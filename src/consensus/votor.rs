@@ -197,14 +197,12 @@ impl<A: All2All> Votor<A> {
                     Vote::new_notar_fallback(slot, hash, &self.voting_key, self.validator_index);
                 self.broadcast(vote.into()).await;
                 self.try_skip_window(slot).await;
-                self.state_mut(slot).bad_window = true;
             }
             PoolEvent::SafeToSkip(slot) => {
                 debug!("voted skip-fallback in slot {slot}");
                 let vote = Vote::new_skip_fallback(slot, &self.voting_key, self.validator_index);
                 self.broadcast(vote.into()).await;
                 self.try_skip_window(slot).await;
-                self.state_mut(slot).bad_window = true;
             }
             PoolEvent::CertCreated(cert) => self.handle_cert_created(cert).await,
             PoolEvent::Standstill(_, certs, votes) => {
@@ -393,16 +391,20 @@ impl<A: All2All> Votor<A> {
     }
 
     /// Sends skip votes for all unvoted slots in the window that `slot` belongs to.
+    ///
+    /// Marks the whole window bad, including already-voted slots, so that
+    /// [`Self::try_final`] withholds their final votes regardless of the order in
+    /// which blockstore events arrive.
     async fn try_skip_window(&mut self, slot: Slot) {
         assert!(slot >= self.first_unpruned_slot());
         trace!("try skip window of slot {slot}");
         for s in slot.slots_in_window() {
-            if self.has_voted(s) {
+            let state = self.state_mut(s);
+            state.bad_window = true;
+            if state.voted {
                 continue;
             }
-            let state = self.state_mut(s);
             state.voted = true;
-            state.bad_window = true;
             let vote = Vote::new_skip(s, &self.voting_key, self.validator_index);
             self.broadcast(vote.into()).await;
             debug!("voted skip for slot {s}");
@@ -612,6 +614,45 @@ mod tests {
             }
             msg @ ConsensusMessage::Cert(_) => panic!("other msg: {msg:?}"),
         }
+    }
+
+    /// An `InvalidBlock` handled *after* we already voted notar for the slot must
+    /// still taint the window, so the notar cert that follows produces no final vote.
+    #[tokio::test]
+    async fn late_invalid_block_suppresses_final_vote() {
+        let (mut votor, ctx) = build_votor().await;
+        let slot = Slot::genesis().next();
+        let hash: BlockHash = Hash::random_for_test().into();
+
+        let block_info = BlockInfo {
+            hash: hash.clone(),
+            parent: genesis_block_id(),
+        };
+        votor
+            .handle_blockstore_event(BlockstoreEvent::Block { slot, block_info })
+            .await;
+        assert_eq!(votor.slots[&slot].voted_notar.as_ref(), Some(&hash));
+
+        votor
+            .handle_blockstore_event(BlockstoreEvent::InvalidBlock(slot))
+            .await;
+        assert!(
+            votor.slots[&slot].bad_window,
+            "an invalid block must taint the window even for an already-voted slot"
+        );
+
+        // `retired` is set only by a final vote, so it proxies for one
+        let vote = Vote::new_notar(slot, hash, &ctx.sks[0], ValidatorIndex::new(0));
+        let Vote::Notar(notar_vote) = vote else {
+            unreachable!()
+        };
+        let cert = Cert::Notar(NotarCert::new(&[notar_vote], ctx.epoch_info.validators()));
+        votor.handle_pool_event(PoolEvent::CertCreated(cert)).await;
+
+        assert!(
+            !votor.slots[&slot].retired,
+            "cast a final vote for a slot whose leader we proved misbehaving"
+        );
     }
 
     #[tokio::test]
