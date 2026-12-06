@@ -1,0 +1,1 @@
+fix the launch smoke test, which looked for a log line the binary no longer prints
