@@ -171,18 +171,19 @@ impl SlotState {
         let voter = vote.signer();
         let v = voter.as_usize();
 
+        // NOTE: Each vote is stored before counting its stake,
+        // so that certificates created by this vote include it.
         let (certs_created, mut votor_events, mut blocks_to_repair) = match vote {
             Vote::Notar(notar_vote) => {
-                let outputs = self.count_notar_stake(slot, notar_vote.block_hash(), voter_stake);
+                let block_hash = notar_vote.block_hash().clone();
                 self.votes.notar[v] = Some(notar_vote);
-                outputs
+                self.count_notar_stake(slot, &block_hash, voter_stake)
             }
             Vote::NotarFallback(nf_vote) => {
-                let outputs = self.count_notar_fallback_stake(nf_vote.block_hash(), voter_stake);
                 let block_hash = nf_vote.block_hash().clone();
-                let res = self.votes.notar_fallback[v].insert(block_hash, nf_vote);
+                let res = self.votes.notar_fallback[v].insert(block_hash.clone(), nf_vote);
                 assert!(res.is_none());
-                outputs
+                self.count_notar_fallback_stake(&block_hash, voter_stake)
             }
             Vote::Skip(skip_vote) => {
                 self.votes.skip[v] = Some(skip_vote);
@@ -703,7 +704,7 @@ impl SlotVotes {
 mod tests {
     use super::*;
     use crate::ValidatorIndex;
-    use crate::consensus::EpochInfo;
+    use crate::consensus::{EpochInfo, ValidatedCert};
     use crate::test_utils::{generate_validators, random_block_id};
 
     /// Wraps shared `EpochInfo` with a `ValidatorEpochInfo` for validator 0.
@@ -968,6 +969,73 @@ mod tests {
         );
         let nf_vote_2 = Vote::new_notar_fallback(slot, other_hash, &sks[4], v4);
         assert_eq!(state.should_ignore_vote(&nf_vote_2), None);
+    }
+
+    #[test]
+    fn safe_to_skip_on_own_notar_vote() {
+        let (sks, epoch_info) = generate_validators(10);
+        let epoch_info = wrap_epoch_info(epoch_info);
+        let (slot, hash) = random_block_id(Slot::new(1));
+        let mut state = SlotState::new(slot, epoch_info);
+
+        // 40% skip has no effect, since we have not voted notar yet
+        for (i, sk) in sks.iter().enumerate().take(5).skip(1) {
+            let skip_vote = Vote::new_skip(slot, sk, ValidatorIndex::new(i as u64));
+            let (_, events, _) = add(&mut state, skip_vote);
+            assert!(events.is_empty());
+        }
+
+        // our notar vote arrives last and makes the slot safe-to-skip
+        let notar_vote = Vote::new_notar(slot, hash, &sks[0], ValidatorIndex::new(0));
+        let (_, events, _) = add(&mut state, notar_vote);
+        assert_eq!(events.as_slice(), [PoolEvent::SafeToSkip(slot)]);
+    }
+
+    #[test]
+    fn created_certs_pass_validation() {
+        let (sks, epoch_info) = generate_validators(10);
+        let epoch_info = wrap_epoch_info(epoch_info);
+        let (slot, hash) = random_block_id(Slot::new(1));
+        let v = |i: usize| ValidatorIndex::new(i as u64);
+        let notar = |i: usize| Vote::new_notar(slot, hash.clone(), &sks[i], v(i));
+
+        // notar votes alone create notar, notar-fallback and fast-final certs,
+        // final votes create a final cert
+        let notar_and_final = (0..8)
+            .map(notar)
+            .chain((0..6).map(|i| Vote::new_final(slot, &sks[i], v(i))))
+            .collect::<Vec<_>>();
+        // notar-fallback votes complete a notar-fallback cert
+        let notar_fallback = (0..2)
+            .map(notar)
+            .chain((2..6).map(|i| Vote::new_notar_fallback(slot, hash.clone(), &sks[i], v(i))))
+            .collect();
+        // skip and skip-fallback votes complete a skip cert
+        let skip = (0..2)
+            .map(|i| Vote::new_skip(slot, &sks[i], v(i)))
+            .chain((2..6).map(|i| Vote::new_skip_fallback(slot, &sks[i], v(i))))
+            .collect();
+
+        let mut created = Vec::new();
+        for votes in [notar_and_final, notar_fallback, skip] {
+            let mut state = SlotState::new(slot, epoch_info.clone());
+            for vote in votes {
+                let (certs, _, _) = add(&mut state, vote);
+                for cert in certs {
+                    // peers run the same validation on received certs,
+                    // which should always succeed on certs created by the pool
+                    let validated = ValidatedCert::try_new(cert.clone(), epoch_info.epoch_info());
+                    assert_eq!(validated.err(), None);
+                    state.add_cert(cert.clone());
+                    created.push(cert);
+                }
+            }
+        }
+        assert!(created.iter().any(|c| matches!(c, Cert::Notar(_))));
+        assert!(created.iter().any(|c| matches!(c, Cert::NotarFallback(_))));
+        assert!(created.iter().any(|c| matches!(c, Cert::FastFinal(_))));
+        assert!(created.iter().any(|c| matches!(c, Cert::Final(_))));
+        assert!(created.iter().any(|c| matches!(c, Cert::Skip(_))));
     }
 
     #[test]
