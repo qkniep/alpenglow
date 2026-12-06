@@ -4,7 +4,7 @@
 //! Plotting module for generating simulation result visualizations.
 //!
 //! Replaces the Python plotting scripts (latency_histogram.py, bandwidth_plot.py,
-//! num_shreds.py) by reading CSV data and producing PNG plots using the
+//! num_shreds.py) by reading CSV data and producing SVG plots using the
 //! `plotters` crate.
 
 use std::path::{Path, PathBuf};
@@ -134,7 +134,7 @@ fn plot_stacked_bar_linear(
     y_max: f64,
 ) -> Result<()> {
     ensure_dir(output_path)?;
-    let root = BitMapBackend::new(output_path, (PLOT_WIDTH, PLOT_HEIGHT)).into_drawing_area();
+    let root = SVGBackend::new(output_path, (PLOT_WIDTH, PLOT_HEIGHT)).into_drawing_area();
     root.fill(&WHITE)?;
     let x_max = x_values.last().copied().unwrap_or(100.0) + 1.0;
     let x_min_val = x_values.first().copied().unwrap_or(0.0) - 1.0;
@@ -170,7 +170,7 @@ fn plot_stacked_bar_log_y(
     y_max: f64,
 ) -> Result<()> {
     ensure_dir(output_path)?;
-    let root = BitMapBackend::new(output_path, (PLOT_WIDTH, PLOT_HEIGHT)).into_drawing_area();
+    let root = SVGBackend::new(output_path, (PLOT_WIDTH, PLOT_HEIGHT)).into_drawing_area();
     root.fill(&WHITE)?;
     let x_max = x_values.last().copied().unwrap_or(1300.0) + 10.0;
     let x_min_val = x_values.first().copied().unwrap_or(0.0) - 10.0;
@@ -206,7 +206,7 @@ fn plot_grouped_bar_log(
     y_max: f64,
 ) -> Result<()> {
     ensure_dir(output_path)?;
-    let root = BitMapBackend::new(output_path, (PLOT_WIDTH, PLOT_HEIGHT)).into_drawing_area();
+    let root = SVGBackend::new(output_path, (PLOT_WIDTH, PLOT_HEIGHT)).into_drawing_area();
     root.fill(&WHITE)?;
     let num_groups = x_labels.len();
     let num_series = groups.len();
@@ -326,7 +326,7 @@ fn generate_latency_plots(
             .map(|(&f, &s)| f - s)
             .collect();
         plot_stacked_bar_linear(
-            &dir.join("latency_histogram_final_only.png"),
+            &dir.join("latency_histogram_final_only.svg"),
             "Alpenglow Latency Histogram for Random Leaders",
             "Validators reached [% of stake]",
             "Latency [ms]",
@@ -365,7 +365,7 @@ fn generate_latency_plots(
                 .collect();
             let y_max = final_vals.iter().cloned().fold(0.0f64, f64::max) * 1.15;
             plot_stacked_bar_linear(
-                &dir.join("latency_histogram.png"),
+                &dir.join("latency_histogram.svg"),
                 "Latency Histogram for Random Leaders",
                 "Validators reached [% of stake]",
                 "Latency [ms]",
@@ -401,7 +401,7 @@ fn generate_latency_plots(
                 .collect();
             let y_max = rotor_vals.iter().cloned().fold(0.0f64, f64::max) * 1.15;
             plot_stacked_bar_linear(
-                &dir.join("latency_histogram_rotor.png"),
+                &dir.join("latency_histogram_rotor.svg"),
                 &format!("Rotor Latency Histogram (gamma = {data_shreds}, Gamma = {total_shreds})"),
                 "Validators reached [% of stake]",
                 "Latency [ms]",
@@ -464,7 +464,7 @@ fn generate_city_latency_plots(
             let cityname = city_display_name(city);
             plot_stacked_bar_linear(
                 &output_dir("latency").join(format!(
-                    "latency_histogram_{}.png",
+                    "latency_histogram_{}.svg",
                     cityname.to_lowercase().replace(' ', "_")
                 )),
                 &format!("Alpenglow Latency Histogram for Leader in {cityname}"),
@@ -550,7 +550,7 @@ fn generate_bandwidth_plots(
     let max_bw = rotor_vals.iter().cloned().fold(0.0f64, f64::max) * 1.15;
     if has_voting {
         plot_stacked_bar_log_y(
-            &dir.join("bandwidth.png"),
+            &dir.join("bandwidth.svg"),
             &format!("Up-Bandwidth Usage Histogram for {goodput_mbps:.0} Mbps Goodput"),
             "Validators",
             "Bandwidth [Mbps]",
@@ -608,7 +608,7 @@ fn generate_safety_plots() -> Result<()> {
                 });
             }
             plot_grouped_bar_log(
-                &dir.join("data_expansion_crash.png"),
+                &dir.join("data_expansion_crash.svg"),
                 "40% Crashes (gamma = 32)",
                 "Total shreds (Gamma)",
                 "Failure probability",
@@ -661,7 +661,7 @@ fn generate_safety_plots() -> Result<()> {
                 });
             }
             plot_grouped_bar_log(
-                &dir.join("total_shreds.png"),
+                &dir.join("total_shreds.svg"),
                 "40% Crashes (kappa = 2)",
                 "Total shreds (Gamma)",
                 "Failure probability",
@@ -702,7 +702,7 @@ fn generate_safety_plots() -> Result<()> {
             });
         }
         plot_grouped_bar_log(
-            &dir.join("adversary.png"),
+            &dir.join("adversary.svg"),
             "Crashes (gamma = 32, Gamma = 64)",
             "Crashed nodes (by stake)",
             "Failure probability",
@@ -845,5 +845,58 @@ pub(crate) fn generate_all_plots(
     }
     if let Err(e) = generate_safety_plots() {
         eprintln!("failed to generate safety plots: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar_series() -> [BarSeries; 2] {
+        [
+            BarSeries {
+                label: "first",
+                values: vec![1.0, 2.0, 3.0],
+                color: BLUE,
+            },
+            BarSeries {
+                label: "second",
+                values: vec![3.0, 2.0, 1.0],
+                color: RED,
+            },
+        ]
+    }
+
+    fn assert_plot_written(path: &Path, title: &str) {
+        let svg = std::fs::read_to_string(path).unwrap();
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains(title));
+        // background and one bar per value of each series
+        assert_eq!(svg.matches("<rect").count(), 1 + 6);
+    }
+
+    // rendering text must not depend on any font being registered or installed
+    #[test]
+    fn plots_are_written_as_svg() {
+        let dir = tempfile::tempdir().unwrap();
+        let x_values = [1.0, 2.0, 3.0];
+        let x_labels = ["a", "b", "c"].map(String::from);
+
+        let path = dir.path().join("linear.svg");
+        let title = "stacked linear plot";
+        plot_stacked_bar_linear(&path, title, "x", "y", &x_values, &bar_series(), 0.0, 10.0)
+            .unwrap();
+        assert_plot_written(&path, title);
+
+        let path = dir.path().join("log.svg");
+        let title = "stacked log plot";
+        plot_stacked_bar_log_y(&path, title, "x", "y", &x_values, &bar_series(), 0.1, 10.0)
+            .unwrap();
+        assert_plot_written(&path, title);
+
+        let path = dir.path().join("grouped.svg");
+        let title = "grouped log plot";
+        plot_grouped_bar_log(&path, title, "x", "y", &x_labels, &bar_series(), 0.1, 10.0).unwrap();
+        assert_plot_written(&path, title);
     }
 }
