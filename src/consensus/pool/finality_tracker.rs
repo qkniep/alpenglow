@@ -189,6 +189,11 @@ impl FinalityTracker {
     /// Updates the `event` all along the way with:
     /// - Any potentially implicitly finalized blocks, and
     /// - any implicitly skipped slots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this would skip or finalize an already decided slot differently
+    /// (consensus safety violation).
     fn handle_implicitly_finalized(
         &mut self,
         source_slot: Slot,
@@ -199,6 +204,13 @@ impl FinalityTracker {
         // parent slot may already be decided and pruned;
         // consider a call to `add_parent` for the `first_unpruned_slot`
         if implicitly_finalized.0 < self.first_unpruned_slot {
+            // NOTE: The `first_unpruned_slot` is always finalized, since every skipped
+            // slot is followed by a decided one. So a chain that crosses it skips
+            // a finalized slot, which the pruned state can no longer show otherwise.
+            assert!(
+                source_slot <= self.first_unpruned_slot,
+                "consensus safety violation"
+            );
             return;
         }
 
@@ -349,6 +361,20 @@ mod tests {
         assert_eq!(event.implicitly_skipped, vec![Slot::new(3)]);
         assert_eq!(tracker.first_unpruned_slot(), Slot::genesis());
         tracker.mark_finalized(random_block_id(Slot::new(3)));
+    }
+
+    #[test]
+    #[should_panic(expected = "consensus safety violation")]
+    fn skipping_pruned_finalized_slot_panics() {
+        let mut tracker = FinalityTracker::default();
+        let block3 = random_block_id(Slot::new(3));
+        tracker.add_parent(block3.clone(), genesis_block_id());
+        tracker.mark_finalized(block3);
+        assert_eq!(tracker.first_unpruned_slot(), Slot::new(3));
+        // finalizing slot 5 with parent in pruned slot 1 would skip finalized slot 3
+        let block5 = random_block_id(Slot::new(5));
+        tracker.add_parent(block5.clone(), random_block_id(Slot::new(1)));
+        tracker.mark_finalized(block5);
     }
 
     #[test]
