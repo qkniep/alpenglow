@@ -1,0 +1,1 @@
+drop the doc comments on the two new tests (test fns carry no docs by convention); keep their point in inline comments
