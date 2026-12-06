@@ -9,6 +9,7 @@
 mod finality_tracker;
 mod parent_ready_tracker;
 mod slot_state;
+mod slot_votes;
 mod sorted_vec;
 
 use std::collections::BTreeMap;
@@ -328,19 +329,19 @@ impl PoolImpl {
         let mut votes = Vec::new();
         let own_id = self.epoch_info.own_id();
         for (_, slot_state) in self.slot_states.range(slots) {
-            if let Some(vote) = &slot_state.votes.finalize[own_id.as_usize()] {
+            if let Some(vote) = &slot_state.votes.finalize()[own_id.as_usize()] {
                 votes.push(Vote::Final(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.notar[own_id.as_usize()] {
+            if let Some(vote) = &slot_state.votes.notar()[own_id.as_usize()] {
                 votes.push(Vote::Notar(vote.clone()));
             }
-            for vote in slot_state.votes.notar_fallback[own_id.as_usize()].values() {
+            for vote in slot_state.votes.notar_fallback()[own_id.as_usize()].values() {
                 votes.push(Vote::NotarFallback(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.skip[own_id.as_usize()] {
+            if let Some(vote) = &slot_state.votes.skip()[own_id.as_usize()] {
                 votes.push(Vote::Skip(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.skip_fallback[own_id.as_usize()] {
+            if let Some(vote) = &slot_state.votes.skip_fallback()[own_id.as_usize()] {
                 votes.push(Vote::SkipFallback(vote.clone()));
             }
         }
@@ -666,6 +667,11 @@ impl Pool for PoolImpl {
 ///
 /// Returns an event count (certs + votor events + repair);
 /// only used as a [`std::hint::black_box`] sink.
+///
+/// # Panics
+///
+/// Panics if `votes` holds two votes that [`SlotState::add_vote`] would count twice,
+/// as the votes are not filtered through [`SlotState::should_ignore_vote`] here.
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub fn bench_replay_votes(
