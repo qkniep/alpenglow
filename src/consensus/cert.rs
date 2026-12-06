@@ -11,6 +11,7 @@ use super::vote::{
 };
 use crate::consensus::EpochInfo;
 use crate::crypto::AggregateSignature;
+use crate::crypto::aggsig::AggregationError;
 use crate::crypto::merkle::BlockHash;
 use crate::{Slot, Stake, ValidatorIndex, ValidatorInfo};
 
@@ -23,6 +24,12 @@ pub enum CertError {
     BlockHashMismatch,
     #[error("votes do not meet the stake threshold")]
     InsufficientStake,
+    /// A vote's signer is not a validator in the given epoch.
+    #[error("signer of a vote is not a validator in the given epoch")]
+    UnknownSigner,
+    /// More than one of the votes has the same signer.
+    #[error("multiple votes from the same signer found during aggregation")]
+    DuplicateSigner,
 }
 
 /// Certificate types used for the consensus protocol.
@@ -179,16 +186,16 @@ impl NotarCert {
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
     /// - [`CertError::BlockHashMismatch`] if the votes have different block hashes.
     /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
-    ///   see [`Self::check_threshold`].
-    ///
-    /// # Panics
-    ///
-    /// - Panics if `votes` is empty.
-    /// - Panics if a signer of a vote is missing from `epoch_info`.
+    ///   see [`Self::check_threshold`]. This includes the case of no votes at all.
+    /// - [`CertError::UnknownSigner`] if a signer of a vote is missing from `epoch_info`.
+    /// - [`CertError::DuplicateSigner`] if multiple votes have the same signer.
     pub fn try_new(votes: &[NotarVote], epoch_info: &EpochInfo) -> Result<Self, CertError> {
         let validators = epoch_info.validators();
-        let slot = votes[0].slot();
-        let block_hash = votes[0].block_hash().clone();
+        let Some(first) = votes.first() else {
+            return Err(CertError::InsufficientStake);
+        };
+        let slot = first.slot();
+        let block_hash = first.block_hash().clone();
 
         for vote in votes {
             if vote.slot() != slot {
@@ -198,7 +205,7 @@ impl NotarCert {
             }
         }
 
-        let agg_sig = aggsig_from_votes(votes, validators);
+        let agg_sig = aggsig_from_votes(votes, validators)?;
         let stake: Stake = votes
             .iter()
             .map(|v| validators[v.signer().as_usize()].stake)
@@ -293,12 +300,9 @@ impl NotarFallbackCert {
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
     /// - [`CertError::BlockHashMismatch`] if the votes have different block hashes.
     /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
-    ///   see [`Self::check_threshold`].
-    ///
-    /// # Panics
-    ///
-    /// - Panics if both `notar_votes` and `nf_votes` are empty.
-    /// - Panics if a signer of a vote is missing from `epoch_info`.
+    ///   see [`Self::check_threshold`]. This includes the case of no votes at all.
+    /// - [`CertError::UnknownSigner`] if a signer of a vote is missing from `epoch_info`.
+    /// - [`CertError::DuplicateSigner`] if multiple votes have the same signer.
     pub fn try_new(
         notar_votes: &[NotarVote],
         nf_votes: &[NotarFallbackVote],
@@ -307,9 +311,10 @@ impl NotarFallbackCert {
         let validators = epoch_info.validators();
         let (slot, block_hash) = if let Some(v) = notar_votes.first() {
             (v.slot(), v.block_hash().clone())
-        } else {
-            let v = nf_votes.first().expect("at least one vote required");
+        } else if let Some(v) = nf_votes.first() {
             (v.slot(), v.block_hash().clone())
+        } else {
+            return Err(CertError::InsufficientStake);
         };
 
         for vote in notar_votes {
@@ -327,6 +332,24 @@ impl NotarFallbackCert {
             }
         }
 
+        let agg_sig_notar = if notar_votes.is_empty() {
+            None
+        } else {
+            Some(aggsig_from_votes(notar_votes, validators)?)
+        };
+
+        let agg_sig_notar_fallback = if nf_votes.is_empty() {
+            None
+        } else {
+            Some(aggsig_from_votes(nf_votes, validators)?)
+        };
+        if let Some(agg_sig) = &agg_sig_notar
+            && nf_votes.iter().any(|v| agg_sig.is_signer(v.signer()))
+        {
+            return Err(CertError::DuplicateSigner);
+        }
+
+        // NOTE: aggregation checked the signers, so indexing cannot panic
         let stake: Stake = notar_votes
             .iter()
             .map(|v| validators[v.signer().as_usize()].stake)
@@ -336,18 +359,6 @@ impl NotarFallbackCert {
                     .map(|v| validators[v.signer().as_usize()].stake),
             )
             .sum();
-
-        let agg_sig_notar = if notar_votes.is_empty() {
-            None
-        } else {
-            Some(aggsig_from_votes(notar_votes, validators))
-        };
-
-        let agg_sig_notar_fallback = if nf_votes.is_empty() {
-            None
-        } else {
-            Some(aggsig_from_votes(nf_votes, validators))
-        };
 
         let cert = Self {
             slot,
@@ -445,12 +456,9 @@ impl SkipCert {
     ///
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
     /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
-    ///   see [`Self::check_threshold`].
-    ///
-    /// # Panics
-    ///
-    /// - Panics if both `skip_votes` and `sf_votes` are empty.
-    /// - Panics if a signer of a vote is missing from `epoch_info`.
+    ///   see [`Self::check_threshold`]. This includes the case of no votes at all.
+    /// - [`CertError::UnknownSigner`] if a signer of a vote is missing from `epoch_info`.
+    /// - [`CertError::DuplicateSigner`] if multiple votes have the same signer.
     pub fn try_new(
         skip_votes: &[SkipVote],
         sf_votes: &[SkipFallbackVote],
@@ -459,8 +467,10 @@ impl SkipCert {
         let validators = epoch_info.validators();
         let slot = if let Some(v) = skip_votes.first() {
             v.slot()
+        } else if let Some(v) = sf_votes.first() {
+            v.slot()
         } else {
-            sf_votes.first().expect("at least one vote required").slot()
+            return Err(CertError::InsufficientStake);
         };
 
         for vote in skip_votes {
@@ -474,6 +484,24 @@ impl SkipCert {
             }
         }
 
+        let agg_sig_skip = if skip_votes.is_empty() {
+            None
+        } else {
+            Some(aggsig_from_votes(skip_votes, validators)?)
+        };
+
+        let agg_sig_skip_fallback = if sf_votes.is_empty() {
+            None
+        } else {
+            Some(aggsig_from_votes(sf_votes, validators)?)
+        };
+        if let Some(agg_sig) = &agg_sig_skip
+            && sf_votes.iter().any(|v| agg_sig.is_signer(v.signer()))
+        {
+            return Err(CertError::DuplicateSigner);
+        }
+
+        // NOTE: aggregation checked the signers, so indexing cannot panic
         let stake: Stake = skip_votes
             .iter()
             .map(|v| validators[v.signer().as_usize()].stake)
@@ -483,18 +511,6 @@ impl SkipCert {
                     .map(|v| validators[v.signer().as_usize()].stake),
             )
             .sum();
-
-        let agg_sig_skip = if skip_votes.is_empty() {
-            None
-        } else {
-            Some(aggsig_from_votes(skip_votes, validators))
-        };
-
-        let agg_sig_skip_fallback = if sf_votes.is_empty() {
-            None
-        } else {
-            Some(aggsig_from_votes(sf_votes, validators))
-        };
 
         let cert = Self {
             slot,
@@ -584,16 +600,16 @@ impl FastFinalCert {
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
     /// - [`CertError::BlockHashMismatch`] if the votes have different block hashes.
     /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
-    ///   see [`Self::check_threshold`].
-    ///
-    /// # Panics
-    ///
-    /// - Panics if `votes` is empty.
-    /// - Panics if a signer of a vote is missing from `epoch_info`.
+    ///   see [`Self::check_threshold`]. This includes the case of no votes at all.
+    /// - [`CertError::UnknownSigner`] if a signer of a vote is missing from `epoch_info`.
+    /// - [`CertError::DuplicateSigner`] if multiple votes have the same signer.
     pub fn try_new(votes: &[NotarVote], epoch_info: &EpochInfo) -> Result<Self, CertError> {
         let validators = epoch_info.validators();
-        let slot = votes[0].slot();
-        let block_hash = votes[0].block_hash().clone();
+        let Some(first) = votes.first() else {
+            return Err(CertError::InsufficientStake);
+        };
+        let slot = first.slot();
+        let block_hash = first.block_hash().clone();
 
         for vote in votes {
             if vote.slot() != slot {
@@ -603,7 +619,7 @@ impl FastFinalCert {
             }
         }
 
-        let agg_sig = aggsig_from_votes(votes, validators);
+        let agg_sig = aggsig_from_votes(votes, validators)?;
         let stake: Stake = votes
             .iter()
             .map(|v| validators[v.signer().as_usize()].stake)
@@ -674,15 +690,15 @@ impl FinalCert {
     ///
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
     /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
-    ///   see [`Self::check_threshold`].
-    ///
-    /// # Panics
-    ///
-    /// - Panics if `votes` is empty.
-    /// - Panics if a signer of a vote is missing from `epoch_info`.
+    ///   see [`Self::check_threshold`]. This includes the case of no votes at all.
+    /// - [`CertError::UnknownSigner`] if a signer of a vote is missing from `epoch_info`.
+    /// - [`CertError::DuplicateSigner`] if multiple votes have the same signer.
     pub fn try_new(votes: &[FinalVote], epoch_info: &EpochInfo) -> Result<Self, CertError> {
         let validators = epoch_info.validators();
-        let slot = votes[0].slot();
+        let Some(first) = votes.first() else {
+            return Err(CertError::InsufficientStake);
+        };
+        let slot = first.slot();
 
         for vote in votes {
             if vote.slot() != slot {
@@ -690,7 +706,7 @@ impl FinalCert {
             }
         }
 
-        let agg_sig = aggsig_from_votes(votes, validators);
+        let agg_sig = aggsig_from_votes(votes, validators)?;
         let stake: Stake = votes
             .iter()
             .map(|v| validators[v.signer().as_usize()].stake)
@@ -740,13 +756,23 @@ impl FinalCert {
     }
 }
 
+/// Aggregates the signatures of `votes`, which must not be empty.
+///
+/// # Errors
+///
+/// - [`CertError::UnknownSigner`] if a signer is missing from `validators`.
+/// - [`CertError::DuplicateSigner`] if multiple votes have the same signer.
 fn aggsig_from_votes<V: SignedVote>(
     votes: &[V],
     validators: &[ValidatorInfo],
-) -> AggregateSignature {
+) -> Result<AggregateSignature, CertError> {
     let sigs = votes.iter().map(SignedVote::sig);
     let indices = votes.iter().map(SignedVote::signer);
-    AggregateSignature::new(sigs, indices, validators.len())
+    AggregateSignature::try_new(sigs, indices, validators.len()).map_err(|err| match err {
+        AggregationError::NoSignatures => CertError::InsufficientStake,
+        AggregationError::IndexOutOfBounds => CertError::UnknownSigner,
+        AggregationError::DuplicateIndex => CertError::DuplicateSigner,
+    })
 }
 
 #[cfg(test)]
@@ -1014,6 +1040,77 @@ mod tests {
         let vote2 = FinalVote::new(Slot::new(2), &sks[1], ValidatorIndex::new(1));
         let res = FinalCert::try_new(&[vote1, vote2], &epoch_info);
         assert_eq!(res.err(), Some(CertError::SlotMismatch));
+    }
+
+    #[test]
+    fn empty_votes() {
+        let (_, epoch_info) = create_signers(2);
+
+        let res = NotarCert::try_new(&[], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
+        let res = NotarFallbackCert::try_new(&[], &[], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
+        let res = SkipCert::try_new(&[], &[], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
+        let res = FastFinalCert::try_new(&[], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
+        let res = FinalCert::try_new(&[], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
+    }
+
+    #[test]
+    fn unknown_signer() {
+        let (sks, epoch_info) = create_signers(2);
+        let hash: BlockHash = Hash::random_for_test().into();
+
+        // validator index 2 does not exist among 2 validators
+        let unknown = ValidatorIndex::new(2);
+        let vote1 = NotarVote::new(Slot::new(1), hash.clone(), &sks[0], ValidatorIndex::new(0));
+        let vote2 = NotarVote::new(Slot::new(1), hash.clone(), &sks[1], unknown);
+        let res = NotarCert::try_new(&[vote1.clone(), vote2.clone()], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::UnknownSigner));
+        let res = FastFinalCert::try_new(&[vote1.clone(), vote2], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::UnknownSigner));
+
+        let nf_vote = NotarFallbackVote::new(Slot::new(1), hash, &sks[1], unknown);
+        let res = NotarFallbackCert::try_new(&[vote1], &[nf_vote], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::UnknownSigner));
+
+        let skip_vote = SkipVote::new(Slot::new(1), &sks[0], ValidatorIndex::new(0));
+        let sf_vote = SkipFallbackVote::new(Slot::new(1), &sks[1], unknown);
+        let res = SkipCert::try_new(&[skip_vote], &[sf_vote], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::UnknownSigner));
+
+        let vote1 = FinalVote::new(Slot::new(1), &sks[0], ValidatorIndex::new(0));
+        let vote2 = FinalVote::new(Slot::new(1), &sks[1], unknown);
+        let res = FinalCert::try_new(&[vote1, vote2], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::UnknownSigner));
+    }
+
+    #[test]
+    fn duplicate_signer() {
+        let (sks, epoch_info) = create_signers(2);
+        let hash: BlockHash = Hash::random_for_test().into();
+        let v0 = ValidatorIndex::new(0);
+
+        // same signer twice in one slice
+        let vote = NotarVote::new(Slot::new(1), hash.clone(), &sks[0], v0);
+        let res = NotarCert::try_new(&[vote.clone(), vote.clone()], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::DuplicateSigner));
+        let res = FastFinalCert::try_new(&[vote.clone(), vote.clone()], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::DuplicateSigner));
+        let final_vote = FinalVote::new(Slot::new(1), &sks[0], v0);
+        let res = FinalCert::try_new(&[final_vote.clone(), final_vote], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::DuplicateSigner));
+
+        // same signer in both slices
+        let nf_vote = NotarFallbackVote::new(Slot::new(1), hash, &sks[0], v0);
+        let res = NotarFallbackCert::try_new(&[vote], &[nf_vote], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::DuplicateSigner));
+        let skip_vote = SkipVote::new(Slot::new(1), &sks[0], v0);
+        let sf_vote = SkipFallbackVote::new(Slot::new(1), &sks[0], v0);
+        let res = SkipCert::try_new(&[skip_vote], &[sf_vote], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::DuplicateSigner));
     }
 
     #[test]
