@@ -561,7 +561,9 @@ impl Pool for PoolImpl {
     async fn recover_from_standstill(&self) {
         let slot = self.finalized_slot();
         let mut certs = self.get_final_certs(slot);
-        assert!(!certs.is_empty(), "no final cert");
+        // NOTE: Genesis is finalized by definition, so it has no final cert.
+        // The standstill can happen before the first finalization, e.g. at cluster start.
+        assert!(slot.is_genesis() || !certs.is_empty(), "no final cert");
         certs.extend(self.get_certs(slot.next()..));
         let votes = self.get_own_votes(slot.next()..);
 
@@ -1395,6 +1397,44 @@ mod tests {
                 unreachable!("unexpected vote {vote:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn standstill_recovery_before_first_finalization() {
+        let mut ctx = setup();
+
+        // we vote for slot 1, see a notarization for slot 2, nothing is finalized
+        let slot1 = Slot::genesis().next();
+        let hash1: BlockHash = Hash::random_for_test().into();
+        ctx.add_notar_votes(slot1, &hash1, 0..1).await;
+        let slot2 = slot1.next();
+        let hash2: BlockHash = Hash::random_for_test().into();
+        ctx.add_notar_votes(slot2, &hash2, 0..7).await;
+        assert_eq!(ctx.pool.finalized_slot(), Slot::genesis());
+
+        // initiate standstill
+        ctx.pool.recover_from_standstill().await;
+
+        // wait for standstill event
+        let (slot, certs, votes) = loop {
+            match ctx.votor_rx.recv().await.unwrap() {
+                PoolEvent::Standstill(slot, certs, votes) => break (slot, certs, votes),
+                PoolEvent::CertCreated(_) => {}
+                event => unreachable!("unexpected event {event:?}"),
+            }
+        };
+
+        // check against expected response: there is no final cert yet,
+        // so everything after genesis is re-broadcast
+        assert_eq!(slot, slot1);
+        assert!(certs.iter().any(|cert| matches!(cert, Cert::Notar(_))));
+        assert!(certs.iter().all(|cert| cert.slot() == slot2));
+        assert_eq!(votes.len(), 2);
+        assert!(
+            votes
+                .iter()
+                .all(|vote| vote.signer() == ValidatorIndex::new(0))
+        );
     }
 
     #[tokio::test]
