@@ -1,0 +1,1 @@
+rework the threshold_not_met test to hand-assemble a below-threshold cert via a test-only NotarCert::new_unchecked; fold in the three nit commits pushed to the PR branch
