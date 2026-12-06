@@ -86,7 +86,6 @@ dependencies = [
  "socket2",
  "tempfile",
  "thiserror",
- "time",
  "tokio",
  "tokio-util",
  "toml",
