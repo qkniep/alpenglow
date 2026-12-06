@@ -405,13 +405,10 @@ impl IndividualSignature {
 /// Errors that can occur when aggregating signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum AggregationError {
-    /// There are no signatures to aggregate.
     #[error("no signatures to aggregate")]
     NoSignatures,
-    /// A validator index does not fit into the bitmask.
     #[error("validator index is out of bounds for the bitmask")]
     IndexOutOfBounds,
-    /// A validator index appears more than once.
     #[error("validator index appears more than once")]
     DuplicateIndex,
 }
