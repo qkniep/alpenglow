@@ -36,6 +36,7 @@ use blst::min_sig::{
 use log::warn;
 use rand::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
+use thiserror::Error;
 use wincode::config::Config;
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -401,32 +402,39 @@ impl IndividualSignature {
     }
 }
 
+/// Errors that can occur when aggregating signatures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum AggregationError {
+    #[error("no signatures to aggregate")]
+    NoSignatures,
+    #[error("validator index is out of bounds for the bitmask")]
+    IndexOutOfBounds,
+    #[error("validator index appears more than once")]
+    DuplicateIndex,
+}
+
 impl AggregateSignature {
-    /// Aggregates the signatures of `sigs` into a single BLS signature.
+    /// Tries to aggregate the signatures of `sigs` into a single BLS signature.
     ///
     /// Augments the aggregate signature with a bitmask of length `num_bits`,
     /// where the bits in `indices` are set to 1.
     ///
-    /// Requirements:
-    /// - `sigs` must not be empty,
-    /// - `sigs` and `indices` must have the same length,
-    /// - the `i`-th signature must belong to the `i`-th validator index,
-    /// - each validator index must be less than `num_bits`,
-    /// - each validator index must appear at most once.
+    /// The `i`-th signature must belong to the `i`-th validator index.
+    ///
+    /// # Errors
+    ///
+    /// - [`AggregationError::NoSignatures`] if `sigs` is empty.
+    /// - [`AggregationError::IndexOutOfBounds`] if any validator index is `>= num_bits`.
+    /// - [`AggregationError::DuplicateIndex`] if `indices` contains a duplicate.
     ///
     /// # Panics
     ///
-    /// Panics if:
-    /// - `sigs` and `indices` have different lengths,
-    /// - `sigs` is empty,
-    /// - any validator index is `>= num_bits`, or
-    /// - `indices` contains a duplicate.
-    #[must_use]
-    pub fn new<'a>(
+    /// Panics if `sigs` and `indices` have different lengths.
+    pub fn try_new<'a>(
         sigs: impl IntoIterator<Item = &'a IndividualSignature>,
         indices: impl IntoIterator<Item = ValidatorIndex>,
         num_bits: usize,
-    ) -> Self {
+    ) -> Result<Self, AggregationError> {
         let mut sigs = sigs.into_iter();
         let mut indices = indices.into_iter();
         let next_pair = || match (sigs.next(), indices.next()) {
@@ -437,23 +445,25 @@ impl AggregateSignature {
         let mut pairs = std::iter::from_fn(next_pair);
 
         let mut bitmask = Bitmask::new(num_bits);
-        let (first_sig, first_idx) = pairs.next().expect("sigs and indices must not be empty");
+        let Some((first_sig, first_idx)) = pairs.next() else {
+            return Err(AggregationError::NoSignatures);
+        };
         let first_bit_idx = first_idx.as_usize();
-        assert!(
-            first_bit_idx < num_bits,
-            "validator index {first_bit_idx} >= num_bits {num_bits}",
-        );
+        if first_bit_idx >= num_bits {
+            return Err(AggregationError::IndexOutOfBounds);
+        }
         // does not check subgroup membership
         let mut agg_sig = BlstAggSig::from_signature(&first_sig.0);
         bitmask.set(first_bit_idx, true);
 
         for (sig, idx) in pairs {
             let bit_idx = idx.as_usize();
-            assert!(
-                bit_idx < num_bits,
-                "validator index {bit_idx} >= num_bits {num_bits}",
-            );
-            assert!(!bitmask.get(bit_idx), "duplicate signer index {bit_idx}");
+            if bit_idx >= num_bits {
+                return Err(AggregationError::IndexOutOfBounds);
+            }
+            if bitmask.get(bit_idx) {
+                return Err(AggregationError::DuplicateIndex);
+            }
             // does not check subgroup membership (`sig_groupcheck=false`)
             agg_sig
                 .add_signature(&sig.0, false)
@@ -461,10 +471,24 @@ impl AggregateSignature {
             bitmask.set(bit_idx, true);
         }
 
-        Self {
+        Ok(Self {
             sig: agg_sig.to_signature(),
             bitmask,
-        }
+        })
+    }
+
+    /// Aggregates the signatures of `sigs` into a single BLS signature.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::try_new`] returns an error or panics.
+    #[must_use]
+    pub fn new<'a>(
+        sigs: impl IntoIterator<Item = &'a IndividualSignature>,
+        indices: impl IntoIterator<Item = ValidatorIndex>,
+        num_bits: usize,
+    ) -> Self {
+        Self::try_new(sigs, indices, num_bits).expect("signatures should be aggregatable")
     }
 
     /// Verifies the aggregate signature against `msg` and `pks`.
@@ -622,16 +646,21 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "duplicate signer")]
-    fn duplicate_signer_panics() {
+    fn no_signatures_rejected() {
+        let res = AggregateSignature::try_new(&[], [], 2);
+        assert_eq!(res.err(), Some(AggregationError::NoSignatures));
+    }
+
+    #[test]
+    fn duplicate_signer_rejected() {
         let sk1 = SecretKey::new(&mut rand::rng());
         let sig1 = sk1.sign_bytes(b"msg");
         let sk2 = SecretKey::new(&mut rand::rng());
         let sig2 = sk2.sign_bytes(b"msg");
 
         // [v0, v1, v0] — the duplicate is reached only after a non-duplicate
-        // has already been added, exercising the in-loop assert path.
-        let _ = AggregateSignature::new(
+        // has already been added, exercising the in-loop check.
+        let res = AggregateSignature::try_new(
             &[sig1, sig2, sig1],
             [
                 ValidatorIndex::new(0),
@@ -640,6 +669,7 @@ mod tests {
             ],
             2,
         );
+        assert_eq!(res.err(), Some(AggregationError::DuplicateIndex));
     }
 
     #[test]
@@ -662,27 +692,27 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "validator index")]
-    fn out_of_bounds_first_index_panics() {
+    fn out_of_bounds_first_index_rejected() {
         let sk1 = SecretKey::new(&mut rand::rng());
         let sig1 = sk1.sign_bytes(b"msg");
         // num_bits=2, but the only validator index is 2 (>= num_bits)
-        let _ = AggregateSignature::new(&[sig1], [ValidatorIndex::new(2)], 2);
+        let res = AggregateSignature::try_new(&[sig1], [ValidatorIndex::new(2)], 2);
+        assert_eq!(res.err(), Some(AggregationError::IndexOutOfBounds));
     }
 
     #[test]
-    #[should_panic(expected = "validator index")]
-    fn out_of_bounds_later_index_panics() {
+    fn out_of_bounds_later_index_rejected() {
         let sk1 = SecretKey::new(&mut rand::rng());
         let sig1 = sk1.sign_bytes(b"msg");
         let sk2 = SecretKey::new(&mut rand::rng());
         let sig2 = sk2.sign_bytes(b"msg");
         // num_bits=2, first index ok, second index 2 (>= num_bits)
-        let _ = AggregateSignature::new(
+        let res = AggregateSignature::try_new(
             &[sig1, sig2],
             [ValidatorIndex::new(0), ValidatorIndex::new(2)],
             2,
         );
+        assert_eq!(res.err(), Some(AggregationError::IndexOutOfBounds));
     }
 
     #[test]
