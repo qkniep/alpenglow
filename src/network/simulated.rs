@@ -34,7 +34,7 @@ use wincode::{SchemaRead, SchemaWrite};
 
 pub use self::core::SimulatedNetworkCore;
 use self::token_bucket::TokenBucket;
-use super::Network;
+use super::{Network, Unauthenticated};
 use crate::ValidatorIndex;
 use crate::network::{MTU_BYTES, NetworkMessageConfig};
 
@@ -75,6 +75,7 @@ where
 {
     type Send = S;
     type Recv = R;
+    type Peer = Unauthenticated;
 
     async fn send(&self, msg: &S, addr: SocketAddr) -> std::io::Result<()> {
         let bytes = crate::serialize(msg);
@@ -100,7 +101,7 @@ where
         first_err.map_or(Ok(()), Err)
     }
 
-    async fn receive(&self) -> std::io::Result<R> {
+    async fn receive_from(&self) -> std::io::Result<(Unauthenticated, R)> {
         loop {
             let Some(buf) = self.receiver.lock().await.recv().await else {
                 return Err(std::io::Error::other("channel closed"));
@@ -112,7 +113,7 @@ where
                     continue;
                 }
             };
-            return Ok(msg);
+            return Ok((Unauthenticated, msg));
         }
     }
 }
@@ -123,7 +124,7 @@ mod tests {
 
     use super::*;
     use crate::crypto::signature::SecretKey;
-    use crate::network::localhost_ip_sockaddr;
+    use crate::network::{PeerId, localhost_ip_sockaddr};
     use crate::shredder::{
         DATA_SHREDS, MAX_DATA_PER_SLICE, RegularShredder, Shred, Shredder, TOTAL_SHREDS,
     };
@@ -153,6 +154,25 @@ mod tests {
         if received.0 != msg.0 {
             panic!("received wrong message");
         }
+    }
+
+    #[tokio::test]
+    async fn receive_from_reports_unauthenticated_peer() {
+        let core = Arc::new(SimulatedNetworkCore::default().with_packet_loss(0.0));
+        let net1: SimulatedNetwork<Ping, Ping> = core.join_unlimited(ValidatorIndex::new(0)).await;
+        let net2: SimulatedNetwork<Ping, Ping> = core.join_unlimited(ValidatorIndex::new(1)).await;
+        let msg = Ping::default();
+
+        net1.send(&msg, localhost_ip_sockaddr(1)).await.unwrap();
+        let (peer, received) = net2.receive_from().await.unwrap();
+        assert_eq!(received.0, msg.0);
+        assert_eq!(peer.validator(), None);
+
+        // nothing can be banned on this network, the peer's messages keep arriving
+        net2.ban(&peer);
+        net1.send(&msg, localhost_ip_sockaddr(1)).await.unwrap();
+        let received = net2.receive().await.unwrap();
+        assert_eq!(received.0, msg.0);
     }
 
     #[tokio::test]
