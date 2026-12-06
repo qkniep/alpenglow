@@ -135,9 +135,15 @@ fn local_cluster_short() {
 #[test]
 #[ignore = "slow launch test; runs via `just test-smoke`"]
 fn performance_test_short() {
+    let dir = tempfile::tempdir().expect("failed to create temporary directory");
+    let report_path = dir.path().join("report.csv");
     let output = cargo_bin_cmd!("performance_test")
         .arg("--duration-secs")
         .arg("5")
+        .arg("--warmup-secs")
+        .arg("1")
+        .arg("--csv")
+        .arg(&report_path)
         .output()
         .expect("failed to run performance_test");
 
@@ -147,10 +153,20 @@ fn performance_test_short() {
         output.status
     );
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // the report is a single row, with a header that names its columns
+    let mut reader = csv::Reader::from_path(&report_path).expect("failed to read the report");
+    let headers = reader.headers().expect("report has no header").clone();
+    let mut rows = reader.records();
+    let row = rows.next().expect("report has no row").expect("bad row");
+    let column = |name: &str| -> u64 {
+        let index = headers.iter().position(|header| header == name);
+        let value = &row[index.expect("report lacks a column")];
+        value.parse().expect("column is not a number")
+    };
+    let (blocks, unfinalized) = (column("blocks"), column("unfinalized_blocks"));
     assert!(
-        stderr.contains("finalized new block"),
-        "expected to see block finalization progress in stderr, got:\n{stderr}"
+        blocks > unfinalized,
+        "expected finalized blocks, but {unfinalized} of {blocks} blocks were not finalized"
     );
 }
 
