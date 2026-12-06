@@ -4,7 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "benchmarks panic on setup failure")]
 
 use alpenglow::crypto::merkle::{SliceMerkleTree, SliceProof};
-use alpenglow::crypto::{IndividualSignature, Signature, aggsig, hash, signature};
+use alpenglow::crypto::{IndividualSignature, Signature, aggsig, hash, signature, wots};
 use alpenglow::shredder::{MAX_DATA_PER_SHRED, MAX_DATA_PER_SLICE};
 use divan::counter::{BytesCount, ItemsCount};
 use rand::prelude::*;
@@ -195,4 +195,42 @@ fn verify_bls(bencher: divan::Bencher) {
                 sig.verify_bytes(&bytes, &pk)
             },
         );
+}
+
+/// Arbitrary seed, key identifier and message for the WOTS-TS benchmarks.
+fn wots_inputs() -> (wots::Seed, wots::KeyId, [u8; 32]) {
+    let mut rng = rand::rng();
+    let (mut seed, mut key, mut message) = ([0; 32], [0; 16], [0; 32]);
+    rng.fill_bytes(&mut seed);
+    rng.fill_bytes(&mut key);
+    rng.fill_bytes(&mut message);
+    (wots::Seed(seed), wots::KeyId(key), message)
+}
+
+#[divan::bench]
+fn keygen_wots(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(wots_inputs)
+        .bench_values(|(seed, key, _)| wots::public_key(&seed, key));
+}
+
+#[divan::bench]
+fn sign_wots(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(wots_inputs)
+        .bench_values(|(seed, key, message)| wots::sign(&seed, key, &message));
+}
+
+#[divan::bench]
+fn verify_wots(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (seed, key, message) = wots_inputs();
+            let public_key = wots::public_key(&seed, key);
+            let signature = wots::sign(&seed, key, &message);
+            (public_key, key, message, signature)
+        })
+        .bench_values(|(public_key, key, message, signature)| {
+            wots::verify(&public_key, key, &message, &signature)
+        });
 }
