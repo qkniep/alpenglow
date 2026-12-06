@@ -111,7 +111,6 @@ impl Cert {
     }
 
     /// Iterates over the signers of this certificate, yielding their IDs.
-    #[must_use]
     pub fn signers(&self) -> Box<dyn Iterator<Item = ValidatorIndex> + '_> {
         match self {
             Self::Notar(n) => Box::new(n.agg_sig.signers()),

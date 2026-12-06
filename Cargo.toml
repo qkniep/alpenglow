@@ -22,13 +22,13 @@ clap = { version = "4", features = ["derive"], optional = true }
 csv = { version = "1", optional = true }
 ctr = "0.10"
 derive_more = { version = "2", features = ["add", "add_assign", "as_ref", "from", "into", "sum"] }
-ed25519-zebra = "4"
+ed25519-zebra = "5"
 either = "1"
 fastrace = "0.7"
 fastrace-opentelemetry = { version = "0.18", optional = true }
 futures = "0.3"
 hex-literal = "1"
-hotpath = "0.26"
+hotpath = "0.33"
 libc = "0.2"
 log = "0.4"
 logforth = { version = "0.30", features = ["append-fastrace", "bridge-log", "filter-rustlog"] }
@@ -48,7 +48,7 @@ sha2 = "0.11"
 smallvec = "1"
 socket2 = "0.6"
 thiserror = "2"
-time = { version = "0.3", features = ["serde"] }
+time = { version = "0.3", features = ["serde"], optional = true }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 toml = { version = "1", optional = true }
@@ -67,7 +67,7 @@ toml = "1"
 [features]
 # CLI binaries (everything under `src/bin/`),
 # gated to keep the library build lean; build them with `--features cli`.
-cli = ["dep:clap", "dep:toml"]
+cli = ["dep:clap", "dep:time", "dep:toml"]
 
 # Activates the `#[hotpath::measure]` profiling instrumentation, which otherwise
 # compiles to no-ops. `hotpath-alloc` additionally tracks allocations per scope.
