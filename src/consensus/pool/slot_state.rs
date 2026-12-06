@@ -4,32 +4,28 @@
 //! Data structures handling votes and certificates for a single slot.
 //!
 //! The main data structure defined here is [`SlotState`], which has components:
-//! - [`SlotVotes`] for all votes in a single slot.
-//! - [`SlotVotedStake`] for all running stake totals in a single slot.
+//! - [`SlotVotes`] for all votes in a single slot and their running stake totals.
 //! - [`SlotCertificates`] for all certificates in a single slot.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use either::Either;
 use smallvec::SmallVec;
 
+use super::slot_votes::SlotVotes;
 use super::sorted_vec::{SortedVecMap, SortedVecSet};
 use super::{PoolEvent, SlashableOffence};
 use crate::consensus::cert::{FastFinalCert, FinalCert, NotarCert, NotarFallbackCert, SkipCert};
-use crate::consensus::{
-    Cert, FinalVote, NotarFallbackVote, NotarVote, SkipFallbackVote, SkipVote, ValidatorEpochInfo,
-    Vote,
-};
+use crate::consensus::{Cert, ValidatorEpochInfo, Vote};
 use crate::crypto::merkle::BlockHash;
 use crate::{BlockId, Slot, Stake};
 
 /// Data structure holding pool state for a single slot.
 pub(super) struct SlotState {
     /// Votes for this slot, contains all vote types and validators.
+    ///
+    /// Also holds the running stake totals for the different types of votes.
     pub(super) votes: SlotVotes,
-    /// Running stake totals for different types of votes.
-    pub(super) voted_stakes: SlotVotedStake,
     /// Certificates for this slot, contains all certificate types and validators.
     pub(super) certificates: SlotCertificates,
     /// Indicates blocks for which we already know their parents.
@@ -46,38 +42,6 @@ pub(super) struct SlotState {
     slot: Slot,
     /// Information about all validators active in this slot.
     pub(super) epoch_info: Arc<ValidatorEpochInfo>,
-}
-
-// PERF: replace storing Votes (50% size overhead) with storing only signatures?
-pub(super) struct SlotVotes {
-    /// Notarization votes for all validators (indexed by `ValidatorIndex`).
-    pub(super) notar: Vec<Option<NotarVote>>,
-    /// Notar-fallback votes for all validators (indexed by `ValidatorIndex`).
-    pub(super) notar_fallback: Vec<BTreeMap<BlockHash, NotarFallbackVote>>,
-    /// Skip votes for all validators (indexed by `ValidatorIndex`).
-    pub(super) skip: Vec<Option<SkipVote>>,
-    /// Skip-fallback votes for all validators (indexed by `ValidatorIndex`).
-    pub(super) skip_fallback: Vec<Option<SkipFallbackVote>>,
-    /// Finalization votes for all validators (indexed by `ValidatorIndex`).
-    pub(super) finalize: Vec<Option<FinalVote>>,
-}
-
-#[derive(Default)]
-pub(super) struct SlotVotedStake {
-    /// Amount of stake for each block has for which we have a notarization vote.
-    pub(super) notar: SortedVecMap<BlockHash, Stake>,
-    /// Amount of stake for each block hash for which we have a notar-fallback vote.
-    pub(super) notar_fallback: SortedVecMap<BlockHash, Stake>,
-    /// Amount of stake for which we have a skip vote.
-    pub(super) skip: Stake,
-    /// Amount of stake for which we have a skip-fallback vote.
-    pub(super) skip_fallback: Stake,
-    /// Amount of stake for which we have a finalization vote.
-    pub(super) finalize: Stake,
-    /// Amount of stake for which we have either notar or skip vote.
-    pub(super) notar_or_skip: Stake,
-    /// Maximum amount of stake that voted notar on the same block.
-    pub(super) top_notar: Stake,
 }
 
 #[derive(Default)]
@@ -134,11 +98,10 @@ impl SlotState {
     pub(super) fn new(slot: Slot, epoch_info: Arc<ValidatorEpochInfo>) -> Self {
         Self {
             votes: SlotVotes::new(epoch_info.epoch_info().validators().len()),
-            voted_stakes: SlotVotedStake::default(),
             certificates: SlotCertificates::default(),
-            parents: SortedVecMap::empty(),
-            pending_safe_to_notar: SortedVecSet::empty(),
-            sent_safe_to_notar: SortedVecSet::empty(),
+            parents: SortedVecMap::new(),
+            pending_safe_to_notar: SortedVecSet::new(),
+            sent_safe_to_notar: SortedVecSet::new(),
             sent_safe_to_skip: false,
 
             slot,
@@ -167,36 +130,40 @@ impl SlotState {
     /// new certificates and checking other conditions, like safe-to-notar.
     ///
     /// Returns potentially created certificates and newly emitted votor events.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this slot already holds a vote of the same type from the same
+    /// validator (and, for a notar-fallback vote, for the same block).
+    /// Callers have to rule this out, see [`SlotState::should_ignore_vote`].
     pub(super) fn add_vote(&mut self, vote: Vote, voter_stake: Stake) -> SlotStateOutputs {
         let slot = vote.slot();
         let voter = vote.signer();
-        let v = voter.as_usize();
 
+        // NOTE: Each vote is stored and counted in a single step, before any check,
+        // so that the checks see it both among the votes and in the stake totals.
         let (certs_created, mut votor_events, mut blocks_to_repair) = match vote {
             Vote::Notar(notar_vote) => {
-                let outputs = self.count_notar_stake(slot, notar_vote.block_hash(), voter_stake);
-                self.votes.notar[v] = Some(notar_vote);
-                outputs
+                let block_hash = notar_vote.block_hash().clone();
+                self.votes.insert_notar(notar_vote, voter_stake);
+                self.check_notar_quorums(slot, &block_hash)
             }
             Vote::NotarFallback(nf_vote) => {
-                let outputs = self.count_notar_fallback_stake(nf_vote.block_hash(), voter_stake);
                 let block_hash = nf_vote.block_hash().clone();
-                let res = self.votes.notar_fallback[v].insert(block_hash, nf_vote);
-                assert!(res.is_none());
-                outputs
+                self.votes.insert_notar_fallback(nf_vote, voter_stake);
+                self.check_notar_fallback_quorum(&block_hash)
             }
             Vote::Skip(skip_vote) => {
-                self.votes.skip[v] = Some(skip_vote);
-                self.voted_stakes.notar_or_skip += voter_stake;
-                self.count_skip_stake(slot, voter_stake, false)
+                self.votes.insert_skip(skip_vote, voter_stake);
+                self.check_skip_quorums(slot)
             }
             Vote::SkipFallback(sf_vote) => {
-                self.votes.skip_fallback[v] = Some(sf_vote);
-                self.count_skip_stake(slot, voter_stake, true)
+                self.votes.insert_skip_fallback(sf_vote, voter_stake);
+                self.check_skip_quorums(slot)
             }
             Vote::Final(final_vote) => {
-                self.votes.finalize[v] = Some(final_vote);
-                self.count_finalize_stake(voter_stake)
+                self.votes.insert_final(final_vote, voter_stake);
+                self.check_final_quorum()
             }
         };
 
@@ -252,31 +219,21 @@ impl SlotState {
         }
     }
 
-    /// Adds a given amount of `stake` to notarization counter for `block_hash`.
-    /// Then, checks if a new notarization certificate can be created.
+    /// Checks the conditions that a newly added notarization vote for `block_hash` may fulfill.
     ///
     /// Returns potentially created certificates and newly emitted votor events.
-    fn count_notar_stake(
-        &mut self,
-        slot: Slot,
-        block_hash: &BlockHash,
-        stake: Stake,
-    ) -> SlotStateOutputs {
+    fn check_notar_quorums(&mut self, slot: Slot, block_hash: &BlockHash) -> SlotStateOutputs {
         let mut new_certs = SmallVec::new();
         let mut votor_events = SmallVec::new();
         let mut blocks_to_repair = SmallVec::new();
 
-        // increment stake
-        let notar_stake = {
-            let counter = self
-                .voted_stakes
-                .notar
-                .get_or_insert_with(block_hash, Stake::default);
-            *counter += stake;
-            *counter
-        };
-        self.voted_stakes.notar_or_skip += stake;
-        self.voted_stakes.top_notar = notar_stake.max(self.voted_stakes.top_notar);
+        let notar_stake = self
+            .votes
+            .stakes()
+            .notar
+            .get(block_hash)
+            .copied()
+            .unwrap_or_default();
 
         // check quorums
         if !self.sent_safe_to_notar.contains(block_hash) {
@@ -294,14 +251,15 @@ impl SlotState {
             && self
                 .epoch_info
                 .epoch_info()
-                .is_weak_quorum(self.voted_stakes.notar_or_skip - self.voted_stakes.top_notar)
-            && self.votes.notar[self.epoch_info.own_id().as_usize()].is_some()
+                .is_weak_quorum(self.votes.stakes().notar_or_skip - self.votes.stakes().top_notar)
+            && self.votes.notar()[self.epoch_info.own_id().as_usize()].is_some()
         {
             votor_events.push(PoolEvent::SafeToSkip(slot));
             self.sent_safe_to_skip = true;
         }
         let nf_stake = self
-            .voted_stakes
+            .votes
+            .stakes()
             .notar_fallback
             .get(block_hash)
             .copied()
@@ -314,50 +272,42 @@ impl SlotState {
         {
             let notar_votes = self.votes.notar_votes(block_hash);
             let nf_votes = self.votes.notar_fallback_votes(block_hash);
-            let cert = NotarFallbackCert::new(
-                &notar_votes,
-                &nf_votes,
-                self.epoch_info.epoch_info().validators(),
-            );
+            let cert =
+                NotarFallbackCert::new(&notar_votes, &nf_votes, self.epoch_info.epoch_info());
             new_certs.push(Cert::NotarFallback(cert));
         }
         if self.epoch_info.epoch_info().is_quorum(notar_stake) && self.certificates.notar.is_none()
         {
             let votes = self.votes.notar_votes(block_hash);
-            let cert = NotarCert::new(&votes, self.epoch_info.epoch_info().validators());
+            let cert = NotarCert::new(&votes, self.epoch_info.epoch_info());
             new_certs.push(Cert::Notar(cert));
         }
         if self.epoch_info.epoch_info().is_strong_quorum(notar_stake)
             && self.certificates.fast_finalize.is_none()
         {
             let votes = self.votes.notar_votes(block_hash);
-            let cert = FastFinalCert::new(&votes, self.epoch_info.epoch_info().validators());
+            let cert = FastFinalCert::new(&votes, self.epoch_info.epoch_info());
             new_certs.push(Cert::FastFinal(cert));
         }
 
         (new_certs, votor_events, blocks_to_repair)
     }
 
-    /// Adds a given amount of `stake` to notar-fallback counter for `block_hash`.
-    /// Then, checks if a new notar-fallback certificate can be created.
+    /// Checks the conditions that a newly added notar-fallback vote for `block_hash` may fulfill.
     ///
     /// Returns potentially created certificates and newly emitted votor events.
-    fn count_notar_fallback_stake(
-        &mut self,
-        block_hash: &BlockHash,
-        stake: Stake,
-    ) -> SlotStateOutputs {
+    fn check_notar_fallback_quorum(&self, block_hash: &BlockHash) -> SlotStateOutputs {
         let mut new_certs = SmallVec::new();
-        let nf_stake = {
-            let counter = self
-                .voted_stakes
-                .notar_fallback
-                .get_or_insert_with(block_hash, Stake::default);
-            *counter += stake;
-            *counter
-        };
+        let nf_stake = self
+            .votes
+            .stakes()
+            .notar_fallback
+            .get(block_hash)
+            .copied()
+            .unwrap_or_default();
         let notar_stake = self
-            .voted_stakes
+            .votes
+            .stakes()
             .notar
             .get(block_hash)
             .copied()
@@ -370,29 +320,20 @@ impl SlotState {
         {
             let notar_votes = self.votes.notar_votes(block_hash);
             let nf_votes = self.votes.notar_fallback_votes(block_hash);
-            let cert = NotarFallbackCert::new(
-                &notar_votes,
-                &nf_votes,
-                self.epoch_info.epoch_info().validators(),
-            );
+            let cert =
+                NotarFallbackCert::new(&notar_votes, &nf_votes, self.epoch_info.epoch_info());
             new_certs.push(Cert::NotarFallback(cert));
         }
         (new_certs, SmallVec::new(), SmallVec::new())
     }
 
-    /// Adds a given amount of `stake` to skip counter for `slot`.
-    /// Then, checks if a new skip certificate can be created.
+    /// Checks the conditions that a newly added skip or skip-fallback vote may fulfill.
     ///
     /// Returns potentially created certificates and newly emitted votor events.
-    fn count_skip_stake(&mut self, slot: Slot, stake: Stake, fallback: bool) -> SlotStateOutputs {
+    fn check_skip_quorums(&mut self, slot: Slot) -> SlotStateOutputs {
         let mut new_certs = SmallVec::new();
         let mut votor_events = SmallVec::new();
         let mut blocks_to_repair = SmallVec::new();
-        if fallback {
-            self.voted_stakes.skip_fallback += stake;
-        } else {
-            self.voted_stakes.skip += stake;
-        }
         // PERF: clone on every skip vote
         for hash in self.pending_safe_to_notar.clone() {
             if self.sent_safe_to_notar.contains(&hash) {
@@ -406,25 +347,21 @@ impl SlotState {
                 SafeToNotarStatus::AwaitingVotes => {}
             }
         }
-        let total_skip_stake = self.voted_stakes.skip + self.voted_stakes.skip_fallback;
+        let total_skip_stake = self.votes.stakes().skip + self.votes.stakes().skip_fallback;
         if self.epoch_info.epoch_info().is_quorum(total_skip_stake)
             && self.certificates.skip.is_none()
         {
             let skip_votes = self.votes.skip_votes();
             let sf_votes = self.votes.skip_fallback_votes();
-            let cert = SkipCert::new(
-                &skip_votes,
-                &sf_votes,
-                self.epoch_info.epoch_info().validators(),
-            );
+            let cert = SkipCert::new(&skip_votes, &sf_votes, self.epoch_info.epoch_info());
             new_certs.push(Cert::Skip(cert));
         }
         if !self.sent_safe_to_skip
             && self
                 .epoch_info
                 .epoch_info()
-                .is_weak_quorum(self.voted_stakes.notar_or_skip - self.voted_stakes.top_notar)
-            && self.votes.notar[self.epoch_info.own_id().as_usize()].is_some()
+                .is_weak_quorum(self.votes.stakes().notar_or_skip - self.votes.stakes().top_notar)
+            && self.votes.notar()[self.epoch_info.own_id().as_usize()].is_some()
         {
             votor_events.push(PoolEvent::SafeToSkip(slot));
             self.sent_safe_to_skip = true;
@@ -432,21 +369,19 @@ impl SlotState {
         (new_certs, votor_events, blocks_to_repair)
     }
 
-    /// Adds a given amount of `stake` to finalization counter for `slot`.
-    /// Then, checks if a new finalization certificate can be created.
+    /// Checks the conditions that a newly added finalization vote may fulfill.
     ///
     /// Returns potentially created certificates and newly emitted votor events.
-    fn count_finalize_stake(&mut self, stake: Stake) -> SlotStateOutputs {
+    fn check_final_quorum(&self) -> SlotStateOutputs {
         let mut new_certs = SmallVec::new();
-        self.voted_stakes.finalize += stake;
         if self
             .epoch_info
             .epoch_info()
-            .is_quorum(self.voted_stakes.finalize)
+            .is_quorum(self.votes.stakes().finalize)
             && self.certificates.finalize.is_none()
         {
             let votes: Vec<_> = self.votes.final_votes();
-            let cert = FinalCert::new(&votes, self.epoch_info.epoch_info().validators());
+            let cert = FinalCert::new(&votes, self.epoch_info.epoch_info());
             new_certs.push(Cert::Final(cert));
         }
         (new_certs, SmallVec::new(), SmallVec::new())
@@ -465,36 +400,36 @@ impl SlotState {
         let v = voter.as_usize();
         match vote {
             Vote::Notar(notar_vote) => {
-                if self.votes.skip[v].is_some() {
+                if self.votes.skip()[v].is_some() {
                     return Some(SlashableOffence::SkipAndNotarize(voter, slot));
                 }
-                if let Some(existing) = &self.votes.notar[v]
+                if let Some(existing) = &self.votes.notar()[v]
                     && notar_vote.block_hash() != existing.block_hash()
                 {
                     return Some(SlashableOffence::NotarDifferentHash(voter, slot));
                 }
             }
             Vote::NotarFallback(_) => {
-                if self.votes.finalize[v].is_some() {
+                if self.votes.finalize()[v].is_some() {
                     return Some(SlashableOffence::NotarFallbackAndFinalize(voter, slot));
                 }
             }
             Vote::Skip(_) => {
-                if self.votes.finalize[v].is_some() {
+                if self.votes.finalize()[v].is_some() {
                     return Some(SlashableOffence::SkipAndFinalize(voter, slot));
-                } else if self.votes.notar[v].is_some() {
+                } else if self.votes.notar()[v].is_some() {
                     return Some(SlashableOffence::SkipAndNotarize(voter, slot));
                 }
             }
             Vote::SkipFallback(_) => {
-                if self.votes.finalize[v].is_some() {
+                if self.votes.finalize()[v].is_some() {
                     return Some(SlashableOffence::SkipAndFinalize(voter, slot));
                 }
             }
             Vote::Final(_) => {
-                if self.votes.skip[v].is_some() || self.votes.skip_fallback[v].is_some() {
+                if self.votes.skip()[v].is_some() || self.votes.skip_fallback()[v].is_some() {
                     return Some(SlashableOffence::SkipAndFinalize(voter, slot));
-                } else if !self.votes.notar_fallback[v].is_empty() {
+                } else if !self.votes.notar_fallback()[v].is_empty() {
                     return Some(SlashableOffence::NotarFallbackAndFinalize(voter, slot));
                 }
             }
@@ -517,18 +452,18 @@ impl SlotState {
         let v = vote.signer().as_usize();
         match vote {
             Vote::Notar(n_vote) => {
-                if self.votes.notar[v].is_some() {
+                if self.votes.notar()[v].is_some() {
                     Some(IgnoreReason::Duplicate)
-                } else if self.votes.notar_fallback[v].contains_key(n_vote.block_hash()) {
+                } else if self.votes.notar_fallback()[v].contains_key(n_vote.block_hash()) {
                     Some(IgnoreReason::NotarNotarFallback)
                 } else {
                     None
                 }
             }
             Vote::NotarFallback(nf_vote) => {
-                if self.votes.notar_fallback[v].contains_key(nf_vote.block_hash()) {
+                if self.votes.notar_fallback()[v].contains_key(nf_vote.block_hash()) {
                     Some(IgnoreReason::Duplicate)
-                } else if self.votes.notar[v]
+                } else if self.votes.notar()[v]
                     .as_ref()
                     .is_some_and(|existing| existing.block_hash() == nf_vote.block_hash())
                 {
@@ -538,24 +473,24 @@ impl SlotState {
                 }
             }
             Vote::Skip(_) => {
-                if self.votes.skip[v].is_some() {
+                if self.votes.skip()[v].is_some() {
                     Some(IgnoreReason::Duplicate)
-                } else if self.votes.skip_fallback[v].is_some() {
+                } else if self.votes.skip_fallback()[v].is_some() {
                     Some(IgnoreReason::SkipSkipFallback)
                 } else {
                     None
                 }
             }
             Vote::SkipFallback(_) => {
-                if self.votes.skip_fallback[v].is_some() {
+                if self.votes.skip_fallback()[v].is_some() {
                     Some(IgnoreReason::Duplicate)
-                } else if self.votes.skip[v].is_some() {
+                } else if self.votes.skip()[v].is_some() {
                     Some(IgnoreReason::SkipSkipFallback)
                 } else {
                     None
                 }
             }
-            Vote::Final(_) => self.votes.finalize[v]
+            Vote::Final(_) => self.votes.finalize()[v]
                 .is_some()
                 .then_some(IgnoreReason::Duplicate),
         }
@@ -564,12 +499,13 @@ impl SlotState {
     fn check_safe_to_notar(&mut self, block_hash: BlockHash) -> SafeToNotarStatus {
         // check general voted stake conditions
         let notar_stake = self
-            .voted_stakes
+            .votes
+            .stakes()
             .notar
             .get(&block_hash)
             .copied()
             .unwrap_or_default();
-        let skip_stake = self.voted_stakes.skip;
+        let skip_stake = self.votes.stakes().skip;
         if !self.epoch_info.epoch_info().is_weakest_quorum(notar_stake) {
             return SafeToNotarStatus::AwaitingVotes;
         }
@@ -595,8 +531,8 @@ impl SlotState {
 
         // check own vote
         let own_id = self.epoch_info.own_id();
-        let skip = &self.votes.skip[own_id.as_usize()];
-        let notar = &self.votes.notar[own_id.as_usize()];
+        let skip = &self.votes.skip()[own_id.as_usize()];
+        let notar = &self.votes.notar()[own_id.as_usize()];
 
         match (skip, notar) {
             (Some(_), _) => {
@@ -649,62 +585,11 @@ impl SlotState {
     }
 }
 
-impl SlotVotes {
-    /// Creates a new container for votes for the given number of validators.
-    ///
-    /// Initially, it contains no votes.
-    pub(super) fn new(num_validators: usize) -> Self {
-        Self {
-            notar: vec![None; num_validators],
-            notar_fallback: vec![BTreeMap::new(); num_validators],
-            skip: vec![None; num_validators],
-            skip_fallback: vec![None; num_validators],
-            finalize: vec![None; num_validators],
-        }
-    }
-
-    // NOTE: `Vec` not `impl Iterator` — cert constructors need a multi-pass slice.
-    /// Returns all notarization votes for the given block hash.
-    pub(super) fn notar_votes(&self, block_hash: &BlockHash) -> Vec<NotarVote> {
-        self.notar
-            .iter()
-            .filter_map(|vote| {
-                vote.as_ref()
-                    .and_then(|vote| (vote.block_hash() == block_hash).then_some(vote))
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Returns all notar-fallback votes for the given block hash.
-    pub(super) fn notar_fallback_votes(&self, block_hash: &BlockHash) -> Vec<NotarFallbackVote> {
-        self.notar_fallback
-            .iter()
-            .filter_map(|m| m.get(block_hash).cloned())
-            .collect()
-    }
-
-    /// Returns all skip votes for this slot.
-    pub(super) fn skip_votes(&self) -> Vec<SkipVote> {
-        self.skip.iter().filter_map(Clone::clone).collect()
-    }
-
-    /// Returns all skip-fallback votes for this slot.
-    pub(super) fn skip_fallback_votes(&self) -> Vec<SkipFallbackVote> {
-        self.skip_fallback.iter().filter_map(Clone::clone).collect()
-    }
-
-    /// Returns all finalization votes for this slot.
-    pub(super) fn final_votes(&self) -> Vec<FinalVote> {
-        self.finalize.iter().filter_map(Clone::clone).collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ValidatorIndex;
-    use crate::consensus::EpochInfo;
+    use crate::consensus::{EpochInfo, NotarVote, ValidatedCert};
     use crate::test_utils::{generate_validators, random_block_id};
 
     /// Wraps shared `EpochInfo` with a `ValidatorEpochInfo` for validator 0.
@@ -729,7 +614,7 @@ mod tests {
             .enumerate()
             .map(|(i, sk)| NotarVote::new(slot, hash.clone(), sk, ValidatorIndex::new(i as u64)))
             .collect();
-        let cert = NotarCert::try_new(&votes, epoch_info.epoch_info().validators()).unwrap();
+        let cert = NotarCert::try_new(&votes, epoch_info.epoch_info()).unwrap();
         assert!(state.certificates.notar.is_none());
         state.add_cert(Cert::Notar(cert));
         assert!(state.certificates.notar.is_some());
@@ -743,11 +628,11 @@ mod tests {
         let mut state = SlotState::new(slot, epoch_info);
         for (i, sk) in sks.iter().enumerate() {
             let notar_vote = Vote::new_notar(slot, hash.clone(), sk, ValidatorIndex::new(i as u64));
-            assert!(state.votes.notar[i].is_none());
+            assert!(state.votes.notar()[i].is_none());
             add(&mut state, notar_vote);
-            assert!(state.votes.notar[i].is_some());
+            assert!(state.votes.notar()[i].is_some());
             assert_eq!(
-                state.voted_stakes.notar.get(&hash),
+                state.votes.stakes().notar.get(&hash),
                 Some(&Stake::new(i as u64 + 1))
             );
         }
@@ -972,6 +857,73 @@ mod tests {
     }
 
     #[test]
+    fn safe_to_skip_on_own_notar_vote() {
+        let (sks, epoch_info) = generate_validators(10);
+        let epoch_info = wrap_epoch_info(epoch_info);
+        let (slot, hash) = random_block_id(Slot::new(1));
+        let mut state = SlotState::new(slot, epoch_info);
+
+        // 40% skip has no effect, since we have not voted notar yet
+        for (i, sk) in sks.iter().enumerate().take(5).skip(1) {
+            let skip_vote = Vote::new_skip(slot, sk, ValidatorIndex::new(i as u64));
+            let (_, events, _) = add(&mut state, skip_vote);
+            assert!(events.is_empty());
+        }
+
+        // our notar vote arrives last and makes the slot safe-to-skip
+        let notar_vote = Vote::new_notar(slot, hash, &sks[0], ValidatorIndex::new(0));
+        let (_, events, _) = add(&mut state, notar_vote);
+        assert_eq!(events.as_slice(), [PoolEvent::SafeToSkip(slot)]);
+    }
+
+    #[test]
+    fn created_certs_pass_validation() {
+        let (sks, epoch_info) = generate_validators(10);
+        let epoch_info = wrap_epoch_info(epoch_info);
+        let (slot, hash) = random_block_id(Slot::new(1));
+        let v = |i: usize| ValidatorIndex::new(i as u64);
+        let notar = |i: usize| Vote::new_notar(slot, hash.clone(), &sks[i], v(i));
+
+        // notar votes alone create notar, notar-fallback and fast-final certs,
+        // final votes create a final cert
+        let notar_and_final = (0..8)
+            .map(notar)
+            .chain((0..6).map(|i| Vote::new_final(slot, &sks[i], v(i))))
+            .collect::<Vec<_>>();
+        // notar-fallback votes complete a notar-fallback cert
+        let notar_fallback = (0..2)
+            .map(notar)
+            .chain((2..6).map(|i| Vote::new_notar_fallback(slot, hash.clone(), &sks[i], v(i))))
+            .collect();
+        // skip and skip-fallback votes complete a skip cert
+        let skip = (0..2)
+            .map(|i| Vote::new_skip(slot, &sks[i], v(i)))
+            .chain((2..6).map(|i| Vote::new_skip_fallback(slot, &sks[i], v(i))))
+            .collect();
+
+        let mut created = Vec::new();
+        for votes in [notar_and_final, notar_fallback, skip] {
+            let mut state = SlotState::new(slot, epoch_info.clone());
+            for vote in votes {
+                let (certs, _, _) = add(&mut state, vote);
+                for cert in certs {
+                    // peers run the same validation on received certs,
+                    // which should always succeed on certs created by the pool
+                    let validated = ValidatedCert::try_new(cert.clone(), epoch_info.epoch_info());
+                    assert_eq!(validated.err(), None);
+                    state.add_cert(cert.clone());
+                    created.push(cert);
+                }
+            }
+        }
+        assert!(created.iter().any(|c| matches!(c, Cert::Notar(_))));
+        assert!(created.iter().any(|c| matches!(c, Cert::NotarFallback(_))));
+        assert!(created.iter().any(|c| matches!(c, Cert::FastFinal(_))));
+        assert!(created.iter().any(|c| matches!(c, Cert::Final(_))));
+        assert!(created.iter().any(|c| matches!(c, Cert::Skip(_))));
+    }
+
+    #[test]
     fn count_finalize_creates_cert_at_quorum() {
         let (sks, epoch_info) = generate_validators(6);
         let epoch_info = wrap_epoch_info(epoch_info);
@@ -986,7 +938,7 @@ mod tests {
             assert!(events.is_empty());
             assert!(blocks.is_empty());
         }
-        assert_eq!(state.voted_stakes.finalize, Stake::new(3));
+        assert_eq!(state.votes.stakes().finalize, Stake::new(3));
 
         // 4/6 final votes, quorum reached, produce final cert
         let final_vote = Vote::new_final(slot, &sks[4], ValidatorIndex::new(4));
@@ -1024,7 +976,7 @@ mod tests {
         assert!(events.is_empty());
         assert!(blocks.is_empty());
         assert_eq!(
-            state.voted_stakes.notar_fallback.get(&hash),
+            state.votes.stakes().notar_fallback.get(&hash),
             Some(&Stake::new(1))
         );
 

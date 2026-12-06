@@ -1,16 +1,14 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use core::f64;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alpenglow::logging;
 use anyhow::Result;
 use clap::Parser;
 use log::{debug, info};
-use time::OffsetDateTime;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinSet;
@@ -153,8 +151,7 @@ impl Machine {
                         let port = BASE_PORT
                             + u16::try_from(d_port).expect("port offset should fit in u16");
                         let rcv_addr = format!("{ip}:{port}");
-                        let time = OffsetDateTime::now_utc();
-                        let timestamp_nanos = time.unix_timestamp_nanos();
+                        let timestamp_nanos = unix_timestamp_nanos();
                         let msg = Message::Ping(PingMsg {
                             machine: self.id,
                             timestamp_nanos,
@@ -189,20 +186,13 @@ impl Machine {
 
                     match msg {
                         Message::Vote(vote) => {
-                            let timestamp = vote.timestamp_nanos;
-                            let vote_time = OffsetDateTime::from_unix_timestamp_nanos(timestamp)
-                                .expect("timestamp from peer should be a valid unix timestamp");
-                            let rcv_time = OffsetDateTime::now_utc();
-                            let delay = (rcv_time - vote_time).as_seconds_f64() * 1000.0;
+                            let rcv_time = unix_timestamp_nanos();
+                            let delay = millis_between(vote.timestamp_nanos, rcv_time);
                             debug!("vote arrived with delay {delay:.1} ms");
                             debug!("{len} bytes received from {addr}");
                             pr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-                            let block_timestamp = vote.block_timestamp;
-                            let block_time =
-                                OffsetDateTime::from_unix_timestamp_nanos(block_timestamp)
-                                    .expect("timestamp from peer should be a valid unix timestamp");
-                            let delay = (rcv_time - block_time).as_seconds_f64() * 1000.0;
+                            let delay = millis_between(vote.block_timestamp, rcv_time);
                             debug!("vote seen {delay:.1} ms after block production");
                             let mut wcvd_guard = wcvd.lock().await;
                             if delay > *wcvd_guard {
@@ -250,8 +240,7 @@ impl Machine {
                                                 .expect("port offset should fit in u16");
                                         let ip = get_machine_ip(self_id, id);
                                         let rcv_addr = format!("{ip}:{port}");
-                                        let time = OffsetDateTime::now_utc();
-                                        let timestamp_nanos = time.unix_timestamp_nanos();
+                                        let timestamp_nanos = unix_timestamp_nanos();
                                         let msg = Message::Vote(VoteMsg {
                                             machine: self_id,
                                             timestamp_nanos,
@@ -302,8 +291,7 @@ impl Machine {
                     for round in 0..ROUNDS {
                         tokio::time::sleep(Duration::from_millis(400)).await;
 
-                        let time = OffsetDateTime::now_utc();
-                        let timestamp_nanos = time.unix_timestamp_nanos();
+                        let timestamp_nanos = unix_timestamp_nanos();
                         let msg = Message::Block(BlockMsg {
                             machine: self_id,
                             timestamp_nanos,
@@ -360,8 +348,7 @@ impl Machine {
                         Message::Ping(ping) => {
                             let ip = MACHINE_IPS[ping.machine];
                             let ping_addr = format!("{}:{}", ip, BASE_PORT - 1);
-                            let time = OffsetDateTime::now_utc();
-                            let timestamp_nanos = time.unix_timestamp_nanos();
+                            let timestamp_nanos = unix_timestamp_nanos();
                             let response = Message::Pong(PongMsg {
                                 machine: self_id,
                                 timestamp_nanos,
@@ -375,17 +362,13 @@ impl Machine {
                                 .expect("failed to send UDP datagram");
                         }
                         Message::Pong(pong) => {
-                            let timestamp1 = pong.timestamp_ping_nanos;
-                            let time1 = OffsetDateTime::from_unix_timestamp_nanos(timestamp1)
-                                .expect("timestamp from peer should be a valid unix timestamp");
-                            let timestamp2 = pong.timestamp_nanos;
-                            let time2 = OffsetDateTime::from_unix_timestamp_nanos(timestamp2)
-                                .expect("timestamp from peer should be a valid unix timestamp");
-                            let now = OffsetDateTime::now_utc();
-                            let rtt = (now - time1).as_seconds_f64() * 1000.0;
+                            let time1 = pong.timestamp_ping_nanos;
+                            let time2 = pong.timestamp_nanos;
+                            let now = unix_timestamp_nanos();
+                            let rtt = millis_between(time1, now);
                             let ping_time = rtt / 2.0;
-                            let p1 = (time2 - time1).as_seconds_f64() * 1000.0;
-                            let p2 = (now - time2).as_seconds_f64() * 1000.0;
+                            let p1 = millis_between(time1, time2);
+                            let p2 = millis_between(time2, now);
                             debug!(
                                 "ping of {ping_time:.1} ms ({p1:.2} + {p2:.2})observed for {addr}"
                             );
@@ -410,8 +393,7 @@ impl Machine {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             let ip = get_machine_ip(self_id, id);
                             let rcv_addr = format!("{}:{}", ip, BASE_PORT - 1);
-                            let time = OffsetDateTime::now_utc();
-                            let timestamp_nanos = time.unix_timestamp_nanos();
+                            let timestamp_nanos = unix_timestamp_nanos();
                             let msg = Message::Ping(PingMsg {
                                 machine: self_id,
                                 timestamp_nanos,
@@ -461,5 +443,41 @@ const fn get_machine_ip(self_id: usize, other_id: usize) -> &'static str {
         "127.0.0.1"
     } else {
         MACHINE_IPS[other_id]
+    }
+}
+
+/// Returns the current wall-clock time in nanoseconds since the Unix epoch.
+fn unix_timestamp_nanos() -> i128 {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should not be set to before the Unix epoch");
+    i128::try_from(since_epoch.as_nanos()).expect("nanoseconds since the Unix epoch fit in `i128`")
+}
+
+/// Returns the number of milliseconds from `start` to `end`.
+///
+/// Both are Unix timestamps in nanoseconds, as given by [`unix_timestamp_nanos`].
+/// The result is negative if `end` lies before `start`.
+fn millis_between(start: i128, end: i128) -> f64 {
+    // timestamps from peers are untrusted, so this must not overflow
+    end.saturating_sub(start) as f64 / 1e6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn millis_between_timestamps() {
+        assert_eq!(millis_between(1_000_000, 3_500_000), 2.5);
+        assert_eq!(millis_between(3_500_000, 1_000_000), -2.5);
+
+        let now = unix_timestamp_nanos();
+        assert_eq!(millis_between(now, now), 0.0);
+        assert_eq!(millis_between(now, now + 1_000_000_000), 1000.0);
+
+        // arbitrary timestamps from peers don't overflow
+        assert!(millis_between(i128::MIN, i128::MAX) > 0.0);
+        assert!(millis_between(i128::MAX, i128::MIN) < 0.0);
     }
 }

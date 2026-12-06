@@ -28,7 +28,6 @@
 
 use std::mem::MaybeUninit;
 
-use bitvec::vec::BitVec;
 use blst::BLST_ERROR;
 use blst::min_sig::{
     AggregateSignature as BlstAggSig, PublicKey as BlstPublicKey, SecretKey as BlstSecretKey,
@@ -37,7 +36,7 @@ use blst::min_sig::{
 use log::warn;
 use rand::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
-use static_assertions::const_assert_eq;
+use thiserror::Error;
 use wincode::config::Config;
 use wincode::{SchemaRead, SchemaWrite};
 
@@ -53,13 +52,13 @@ const DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_";
 /// This way signatures are twice as big as if we used compressed signatures.
 /// However, we save the time of uncompressing the signature before verifying.
 const UNCOMPRESSED_SIG_SIZE: usize = 96;
-const_assert_eq!(
-    UNCOMPRESSED_SIG_SIZE,
-    std::mem::size_of::<blst::blst_p1_affine>()
-);
+const _: () = assert!(UNCOMPRESSED_SIG_SIZE == std::mem::size_of::<blst::blst_p1_affine>());
 
 /// Maximum number of signers that can be aggregated into an aggregate signature.
 const MAX_SIGNERS: usize = 2048;
+
+/// Number of bits in each word of a [`Bitmask`].
+const WORD_BITS: usize = usize::BITS as usize;
 
 /// A secret key for the aggregate signature scheme.
 ///
@@ -151,7 +150,7 @@ unsafe impl<C: Config> SchemaWrite<C> for IndividualSignature {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregateSignature {
     sig: BlstSignature,
-    bitmask: BitVec,
+    bitmask: Bitmask,
 }
 
 // SAFETY: `TYPE_META` is the default `Dynamic`, which carries no obligation.
@@ -169,7 +168,7 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for AggregateSignature {
             warn!("encountered invalid BLS sig: {e:?}");
             wincode::ReadError::Custom("invalid BLS encoding")
         })?;
-        let bitmask = read_bitvec::<C>(&mut reader, MAX_SIGNERS)?;
+        let bitmask = read_bitmask::<C>(&mut reader, MAX_SIGNERS)?;
         dst.write(AggregateSignature { sig, bitmask });
         wincode::ReadResult::Ok(())
     }
@@ -177,67 +176,153 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for AggregateSignature {
 
 // SAFETY: `TYPE_META` is the default `Dynamic`, which carries no obligation.
 // `size_of` returns exactly the bytes `write` produces: `UNCOMPRESSED_SIG_SIZE`
-// for `serialize()` plus `bitvec_size`, matching `write_bitvec`.
+// for `serialize()` plus `bitmask_size`, matching `write_bitmask`.
 unsafe impl<C: Config> SchemaWrite<C> for AggregateSignature {
     type Src = AggregateSignature;
 
     fn size_of(src: &Self::Src) -> wincode::WriteResult<usize> {
-        Ok(UNCOMPRESSED_SIG_SIZE + bitvec_size(&src.bitmask))
+        Ok(UNCOMPRESSED_SIG_SIZE + bitmask_size(&src.bitmask))
     }
 
     fn write(mut writer: impl wincode::io::Writer, src: &Self::Src) -> wincode::WriteResult<()> {
         writer.write(&src.sig.serialize())?;
-        write_bitvec::<C>(&mut writer, &src.bitmask)
+        write_bitmask::<C>(&mut writer, &src.bitmask)
     }
 }
 
-/// Returns the serialized byte size of a [`BitVec`].
-fn bitvec_size(bitmask: &BitVec) -> usize {
-    // num_bits (usize) + num_usizes (usize) + usize_data
-    8 + 8 + 8 * bitmask.as_raw_slice().len()
+/// A fixed-length sequence of bits, marking the signers of an [`AggregateSignature`].
+///
+/// Bit `i` is stored in word `i / WORD_BITS`, at position `i % WORD_BITS`
+/// counted from the least significant bit.
+/// There are always exactly as many words as needed to hold all bits,
+/// and the unused bits of the last word are always zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bitmask {
+    /// Number of bits in the bitmask.
+    len: usize,
+    /// Words holding the bits.
+    words: Vec<usize>,
 }
 
-/// Deserializes a [`BitVec`] from a wincode reader, rejecting inputs exceeding `max_bits`.
-fn read_bitvec<'de, C: Config>(
+impl Bitmask {
+    /// Creates a new bitmask of `len` bits, all of them unset.
+    fn new(len: usize) -> Self {
+        Self {
+            len,
+            words: vec![0; len.div_ceil(WORD_BITS)],
+        }
+    }
+
+    /// Creates a bitmask from the first `len` bits stored in `words`.
+    ///
+    /// Any further words and bits are dropped.
+    /// Returns [`None`] if `words` holds fewer than `len` bits.
+    fn from_words(mut words: Vec<usize>, len: usize) -> Option<Self> {
+        let num_words = len.div_ceil(WORD_BITS);
+        if num_words > words.len() {
+            return None;
+        }
+        words.truncate(num_words);
+        let used_bits_in_last_word = len % WORD_BITS;
+        if used_bits_in_last_word != 0
+            && let Some(last) = words.last_mut()
+        {
+            *last &= (1 << used_bits_in_last_word) - 1;
+        }
+        Some(Self { len, words })
+    }
+
+    /// Returns the number of bits in the bitmask.
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` iff the bit at `idx` is set.
+    ///
+    /// Bits beyond the length of the bitmask are never set.
+    fn get(&self, idx: usize) -> bool {
+        idx < self.len && self.words[idx / WORD_BITS] & (1 << (idx % WORD_BITS)) != 0
+    }
+
+    /// Sets the bit at `idx` to `value`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is not less than the length of the bitmask.
+    fn set(&mut self, idx: usize, value: bool) {
+        assert!(
+            idx < self.len,
+            "bit index {idx} >= bitmask length {}",
+            self.len,
+        );
+        let bit = 1 << (idx % WORD_BITS);
+        if value {
+            self.words[idx / WORD_BITS] |= bit;
+        } else {
+            self.words[idx / WORD_BITS] &= !bit;
+        }
+    }
+
+    /// Returns the number of set bits.
+    fn count_ones(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// Iterates over the indices of all set bits, in increasing order.
+    fn iter_ones(&self) -> impl Iterator<Item = usize> {
+        self.words.iter().enumerate().flat_map(|(i, &word)| {
+            let mut remaining = word;
+            std::iter::from_fn(move || {
+                (remaining != 0).then(|| {
+                    let bit = remaining.trailing_zeros() as usize;
+                    // clears the lowest set bit
+                    remaining &= remaining - 1;
+                    i * WORD_BITS + bit
+                })
+            })
+        })
+    }
+}
+
+/// Returns the serialized byte size of a [`Bitmask`].
+fn bitmask_size(bitmask: &Bitmask) -> usize {
+    // num_bits (usize) + num_usizes (usize) + usize_data
+    8 + 8 + 8 * bitmask.words.len()
+}
+
+/// Deserializes a [`Bitmask`] from a wincode reader, rejecting inputs exceeding `max_bits`.
+fn read_bitmask<'de, C: Config>(
     reader: &mut impl wincode::io::Reader<'de>,
     max_bits: usize,
-) -> wincode::ReadResult<BitVec> {
+) -> wincode::ReadResult<Bitmask> {
     let num_bits = <usize as SchemaRead<'de, C>>::get(&mut *reader)?;
     let bitmask_raw_vec = <Vec<usize> as SchemaRead<'de, C>>::get(&mut *reader)?;
 
-    if bitmask_raw_vec.len() > max_bits.div_ceil(usize::BITS as usize) {
+    if bitmask_raw_vec.len() > max_bits.div_ceil(WORD_BITS) {
         warn!(
             "bitmask too long: {} bits > {} max signers",
-            bitmask_raw_vec.len() * usize::BITS as usize,
+            bitmask_raw_vec.len() * WORD_BITS,
             max_bits
         );
         return Err(wincode::ReadError::Custom("bitmask too long"));
     }
-    if num_bits > usize::BITS as usize * bitmask_raw_vec.len() {
-        warn!(
-            "want to use too many bits: {} bits > {} bits allocated",
-            num_bits,
-            bitmask_raw_vec.len() * usize::BITS as usize,
-        );
-        return Err(wincode::ReadError::Custom("want to use too many bits"));
-    }
 
-    // the `BitVec` is now initialized with some `usize` elements
     // we only want to use the first `num_bits` bits, as this is the intended length
-    // some last bits may be uninitialized and will be ignored by `BitVec`
-    let mut bitmask =
-        BitVec::try_from_vec(bitmask_raw_vec).expect("bitmask vector should never be too big");
-    bitmask.truncate(num_bits);
-    Ok(bitmask)
+    // any other bits we were sent are dropped by `Bitmask::from_words`
+    let bits_allocated = bitmask_raw_vec.len() * WORD_BITS;
+    Bitmask::from_words(bitmask_raw_vec, num_bits).ok_or_else(|| {
+        warn!("want to use too many bits: {num_bits} bits > {bits_allocated} bits allocated");
+        wincode::ReadError::Custom("want to use too many bits")
+    })
 }
 
-/// Serializes a [`BitVec`] into a wincode writer.
-fn write_bitvec<C: Config>(
+/// Serializes a [`Bitmask`] into a wincode writer.
+fn write_bitmask<C: Config>(
     writer: &mut impl wincode::io::Writer,
-    bitmask: &BitVec,
+    bitmask: &Bitmask,
 ) -> wincode::WriteResult<()> {
     <usize as SchemaWrite<C>>::write(&mut *writer, &bitmask.len())?;
-    <[usize] as SchemaWrite<C>>::write(&mut *writer, bitmask.as_raw_slice())?;
+    <[usize] as SchemaWrite<C>>::write(&mut *writer, &bitmask.words)?;
     Ok(())
 }
 
@@ -317,32 +402,39 @@ impl IndividualSignature {
     }
 }
 
+/// Errors that can occur when aggregating signatures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum AggregationError {
+    #[error("no signatures to aggregate")]
+    NoSignatures,
+    #[error("validator index is out of bounds for the bitmask")]
+    IndexOutOfBounds,
+    #[error("validator index appears more than once")]
+    DuplicateIndex,
+}
+
 impl AggregateSignature {
-    /// Aggregates the signatures of `sigs` into a single BLS signature.
+    /// Tries to aggregate the signatures of `sigs` into a single BLS signature.
     ///
     /// Augments the aggregate signature with a bitmask of length `num_bits`,
     /// where the bits in `indices` are set to 1.
     ///
-    /// Requirements:
-    /// - `sigs` must not be empty,
-    /// - `sigs` and `indices` must have the same length,
-    /// - the `i`-th signature must belong to the `i`-th validator index,
-    /// - each validator index must be less than `num_bits`,
-    /// - each validator index must appear at most once.
+    /// The `i`-th signature must belong to the `i`-th validator index.
+    ///
+    /// # Errors
+    ///
+    /// - [`AggregationError::NoSignatures`] if `sigs` is empty.
+    /// - [`AggregationError::IndexOutOfBounds`] if any validator index is `>= num_bits`.
+    /// - [`AggregationError::DuplicateIndex`] if `indices` contains a duplicate.
     ///
     /// # Panics
     ///
-    /// Panics if:
-    /// - `sigs` and `indices` have different lengths,
-    /// - `sigs` is empty,
-    /// - any validator index is `>= num_bits`, or
-    /// - `indices` contains a duplicate.
-    #[must_use]
-    pub fn new<'a>(
+    /// Panics if `sigs` and `indices` have different lengths.
+    pub fn try_new<'a>(
         sigs: impl IntoIterator<Item = &'a IndividualSignature>,
         indices: impl IntoIterator<Item = ValidatorIndex>,
         num_bits: usize,
-    ) -> Self {
+    ) -> Result<Self, AggregationError> {
         let mut sigs = sigs.into_iter();
         let mut indices = indices.into_iter();
         let next_pair = || match (sigs.next(), indices.next()) {
@@ -352,24 +444,26 @@ impl AggregateSignature {
         };
         let mut pairs = std::iter::from_fn(next_pair);
 
-        let mut bitmask = bitvec::bitvec![0; num_bits];
-        let (first_sig, first_idx) = pairs.next().expect("sigs and indices must not be empty");
+        let mut bitmask = Bitmask::new(num_bits);
+        let Some((first_sig, first_idx)) = pairs.next() else {
+            return Err(AggregationError::NoSignatures);
+        };
         let first_bit_idx = first_idx.as_usize();
-        assert!(
-            first_bit_idx < num_bits,
-            "validator index {first_bit_idx} >= num_bits {num_bits}",
-        );
+        if first_bit_idx >= num_bits {
+            return Err(AggregationError::IndexOutOfBounds);
+        }
         // does not check subgroup membership
         let mut agg_sig = BlstAggSig::from_signature(&first_sig.0);
         bitmask.set(first_bit_idx, true);
 
         for (sig, idx) in pairs {
             let bit_idx = idx.as_usize();
-            assert!(
-                bit_idx < num_bits,
-                "validator index {bit_idx} >= num_bits {num_bits}",
-            );
-            assert!(!bitmask[bit_idx], "duplicate signer index {bit_idx}");
+            if bit_idx >= num_bits {
+                return Err(AggregationError::IndexOutOfBounds);
+            }
+            if bitmask.get(bit_idx) {
+                return Err(AggregationError::DuplicateIndex);
+            }
             // does not check subgroup membership (`sig_groupcheck=false`)
             agg_sig
                 .add_signature(&sig.0, false)
@@ -377,10 +471,24 @@ impl AggregateSignature {
             bitmask.set(bit_idx, true);
         }
 
-        Self {
+        Ok(Self {
             sig: agg_sig.to_signature(),
             bitmask,
-        }
+        })
+    }
+
+    /// Aggregates the signatures of `sigs` into a single BLS signature.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::try_new`] returns an error or panics.
+    #[must_use]
+    pub fn new<'a>(
+        sigs: impl IntoIterator<Item = &'a IndividualSignature>,
+        indices: impl IntoIterator<Item = ValidatorIndex>,
+        num_bits: usize,
+    ) -> Self {
+        Self::try_new(sigs, indices, num_bits).expect("signatures should be aggregatable")
     }
 
     /// Verifies the aggregate signature against `msg` and `pks`.
@@ -416,11 +524,7 @@ impl AggregateSignature {
     /// Returns `true` iff this validator's signature is part of the aggregate.
     #[must_use]
     pub fn is_signer(&self, validator_index: ValidatorIndex) -> bool {
-        *self
-            .bitmask
-            .get(validator_index.as_usize())
-            .as_deref()
-            .unwrap_or(&false)
+        self.bitmask.get(validator_index.as_usize())
     }
 
     /// Iterates over all signers of this aggregate signature.
@@ -542,16 +646,21 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "duplicate signer")]
-    fn duplicate_signer_panics() {
+    fn no_signatures_rejected() {
+        let res = AggregateSignature::try_new(&[], [], 2);
+        assert_eq!(res.err(), Some(AggregationError::NoSignatures));
+    }
+
+    #[test]
+    fn duplicate_signer_rejected() {
         let sk1 = SecretKey::new(&mut rand::rng());
         let sig1 = sk1.sign_bytes(b"msg");
         let sk2 = SecretKey::new(&mut rand::rng());
         let sig2 = sk2.sign_bytes(b"msg");
 
         // [v0, v1, v0] — the duplicate is reached only after a non-duplicate
-        // has already been added, exercising the in-loop assert path.
-        let _ = AggregateSignature::new(
+        // has already been added, exercising the in-loop check.
+        let res = AggregateSignature::try_new(
             &[sig1, sig2, sig1],
             [
                 ValidatorIndex::new(0),
@@ -560,6 +669,7 @@ mod tests {
             ],
             2,
         );
+        assert_eq!(res.err(), Some(AggregationError::DuplicateIndex));
     }
 
     #[test]
@@ -582,27 +692,27 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "validator index")]
-    fn out_of_bounds_first_index_panics() {
+    fn out_of_bounds_first_index_rejected() {
         let sk1 = SecretKey::new(&mut rand::rng());
         let sig1 = sk1.sign_bytes(b"msg");
         // num_bits=2, but the only validator index is 2 (>= num_bits)
-        let _ = AggregateSignature::new(&[sig1], [ValidatorIndex::new(2)], 2);
+        let res = AggregateSignature::try_new(&[sig1], [ValidatorIndex::new(2)], 2);
+        assert_eq!(res.err(), Some(AggregationError::IndexOutOfBounds));
     }
 
     #[test]
-    #[should_panic(expected = "validator index")]
-    fn out_of_bounds_later_index_panics() {
+    fn out_of_bounds_later_index_rejected() {
         let sk1 = SecretKey::new(&mut rand::rng());
         let sig1 = sk1.sign_bytes(b"msg");
         let sk2 = SecretKey::new(&mut rand::rng());
         let sig2 = sk2.sign_bytes(b"msg");
         // num_bits=2, first index ok, second index 2 (>= num_bits)
-        let _ = AggregateSignature::new(
+        let res = AggregateSignature::try_new(
             &[sig1, sig2],
             [ValidatorIndex::new(0), ValidatorIndex::new(2)],
             2,
         );
+        assert_eq!(res.err(), Some(AggregationError::IndexOutOfBounds));
     }
 
     #[test]
@@ -614,6 +724,137 @@ mod tests {
 
         let result: wincode::ReadResult<IndividualSignature> = wincode::deserialize(&identity);
         assert!(result.is_err(), "identity signature must be rejected");
+    }
+
+    fn aggsig_with_signers(signers: &[u64], num_bits: usize) -> AggregateSignature {
+        let sigs: Vec<_> = signers
+            .iter()
+            .map(|_| SecretKey::new(&mut rand::rng()).sign_bytes(b"msg"))
+            .collect();
+        let indices = signers.iter().map(|&v| ValidatorIndex::new(v));
+        AggregateSignature::new(&sigs, indices, num_bits)
+    }
+
+    #[test]
+    fn bitmask_basic() {
+        let mut bitmask = Bitmask::new(130);
+        assert_eq!(bitmask.len(), 130);
+        assert_eq!(bitmask.count_ones(), 0);
+        assert_eq!(bitmask.iter_ones().count(), 0);
+
+        // set bits on both sides of each word boundary, out of order
+        for idx in [129, 0, 64, 63, 128] {
+            assert!(!bitmask.get(idx));
+            bitmask.set(idx, true);
+            assert!(bitmask.get(idx));
+        }
+        assert_eq!(bitmask.count_ones(), 5);
+        let ones: Vec<_> = bitmask.iter_ones().collect();
+        assert_eq!(ones, [0, 63, 64, 128, 129]);
+
+        // bits beyond the end are never set
+        assert!(!bitmask.get(130));
+        assert!(!bitmask.get(usize::MAX));
+
+        bitmask.set(64, false);
+        assert!(!bitmask.get(64));
+        let ones: Vec<_> = bitmask.iter_ones().collect();
+        assert_eq!(ones, [0, 63, 128, 129]);
+    }
+
+    #[test]
+    #[should_panic(expected = "bitmask length")]
+    fn bitmask_set_out_of_bounds_panics() {
+        Bitmask::new(64).set(64, true);
+    }
+
+    #[test]
+    fn bitmask_from_words() {
+        // all words and bits beyond the length are dropped
+        let bitmask = Bitmask::from_words(vec![usize::MAX; 3], 67).unwrap();
+        let mut expected = Bitmask::new(67);
+        for idx in 0..67 {
+            expected.set(idx, true);
+        }
+        assert_eq!(bitmask, expected);
+        assert_eq!(bitmask.count_ones(), 67);
+
+        // lengths that end exactly on a word boundary
+        let bitmask = Bitmask::from_words(vec![usize::MAX], 64).unwrap();
+        assert_eq!(bitmask.count_ones(), 64);
+        assert_eq!(Bitmask::from_words(vec![], 0), Some(Bitmask::new(0)));
+
+        // too few words for the length
+        assert_eq!(Bitmask::from_words(vec![0], 65), None);
+        assert_eq!(Bitmask::from_words(vec![], 1), None);
+    }
+
+    #[test]
+    fn serialize_bitmask() {
+        let aggsig = aggsig_with_signers(&[0, 66], 67);
+        let bytes = wincode::serialize(&aggsig).unwrap();
+
+        // the signature is followed by the number of bits, the number of words
+        // and the words themselves, with the first signer in the lowest bit
+        let mut expected = bytes[..UNCOMPRESSED_SIG_SIZE].to_vec();
+        for word in [67_u64, 2, 1 << 0, 1 << (66 - 64)] {
+            expected.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(bytes, expected);
+
+        let deserialized: AggregateSignature = wincode::deserialize(&bytes).unwrap();
+        assert_eq!(deserialized, aggsig);
+    }
+
+    #[test]
+    fn deserialize_drops_unused_bitmask_bits() {
+        let aggsig = aggsig_with_signers(&[0, 2], 3);
+        let bytes = wincode::serialize(&aggsig).unwrap();
+
+        // set all unused bits of the only word and append a second, unused word
+        let mut padded = bytes[..UNCOMPRESSED_SIG_SIZE].to_vec();
+        for word in [3, 2, 0b101 | !0b111, u64::MAX] {
+            padded.extend_from_slice(&word.to_le_bytes());
+        }
+
+        let deserialized: AggregateSignature = wincode::deserialize(&padded).unwrap();
+        assert_eq!(deserialized, aggsig);
+        assert_eq!(deserialized.signers().count(), 2);
+        assert_eq!(wincode::serialize(&deserialized).unwrap(), bytes);
+    }
+
+    #[test]
+    fn deserialize_rejects_oversized_bitmask() {
+        let aggsig = aggsig_with_signers(&[0, 2], 3);
+        let bytes = wincode::serialize(&aggsig).unwrap();
+        let sig_bytes = &bytes[..UNCOMPRESSED_SIG_SIZE];
+
+        // more bits than the words can hold
+        let mut too_many_bits = sig_bytes.to_vec();
+        for word in [65_u64, 1, 0b101] {
+            too_many_bits.extend_from_slice(&word.to_le_bytes());
+        }
+        let result: wincode::ReadResult<AggregateSignature> = wincode::deserialize(&too_many_bits);
+        assert!(result.is_err());
+
+        // more words than needed for the maximum number of signers
+        let num_words = MAX_SIGNERS as u64 / 64 + 1;
+        let mut too_many_words = sig_bytes.to_vec();
+        for word in [3, num_words, 0b101] {
+            too_many_words.extend_from_slice(&word.to_le_bytes());
+        }
+        too_many_words.resize(bytes.len() + 8 * (num_words as usize - 1), 0);
+        let result: wincode::ReadResult<AggregateSignature> = wincode::deserialize(&too_many_words);
+        assert!(result.is_err());
+
+        // one word less is accepted
+        let mut max_words = sig_bytes.to_vec();
+        for word in [3, num_words - 1, 0b101] {
+            max_words.extend_from_slice(&word.to_le_bytes());
+        }
+        max_words.resize(bytes.len() + 8 * (num_words as usize - 2), 0);
+        let deserialized: AggregateSignature = wincode::deserialize(&max_words).unwrap();
+        assert_eq!(deserialized, aggsig);
     }
 
     #[test]

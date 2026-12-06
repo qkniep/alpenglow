@@ -27,8 +27,6 @@ use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use futures::future::join_all;
 use log::warn;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use wincode::config::DefaultConfig;
@@ -70,14 +68,18 @@ impl<S, R> SimulatedNetwork<S, R> {
     }
 }
 
-#[async_trait]
 impl<S, R> Network for SimulatedNetwork<S, R>
 where
     S: SchemaWrite<DefaultConfig, Src = S> + Send + Sync,
     R: for<'de> SchemaRead<'de, NetworkMessageConfig, Dst = R> + Send + Sync,
 {
-    type Recv = R;
     type Send = S;
+    type Recv = R;
+
+    async fn send(&self, msg: &S, addr: SocketAddr) -> std::io::Result<()> {
+        let bytes = crate::serialize(msg);
+        self.send_serialized(bytes, addr).await
+    }
 
     async fn send_to_many(
         &self,
@@ -85,19 +87,17 @@ where
         addrs: impl IntoIterator<Item = SocketAddr> + Send,
     ) -> std::io::Result<()> {
         let bytes = crate::serialize(msg);
-        let tasks = addrs.into_iter().map(|addr| {
-            let bytes = bytes.clone();
-            async move { self.send_serialized(bytes, addr).await }
-        });
-        for res in join_all(tasks).await {
-            let () = res?;
+        // NOTE: collected up front, as the iterator may not be `Send`
+        // and so can't be held across the awaits below
+        let addrs: Vec<SocketAddr> = addrs.into_iter().collect();
+        // store first error encountered, but keep sending the rest
+        let mut first_err = None;
+        for addr in addrs {
+            if let Err(e) = self.send_serialized(bytes.clone(), addr).await {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
-    }
-
-    async fn send(&self, msg: &S, addr: SocketAddr) -> std::io::Result<()> {
-        let bytes = crate::serialize(msg);
-        self.send_serialized(bytes, addr).await
+        first_err.map_or(Ok(()), Err)
     }
 
     async fn receive(&self) -> std::io::Result<R> {

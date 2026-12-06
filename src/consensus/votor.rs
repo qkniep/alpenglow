@@ -481,6 +481,7 @@ mod tests {
     use super::*;
     use crate::all2all::TrivialAll2All;
     use crate::consensus::cert::{FinalCert, NotarCert};
+    use crate::consensus::vote::{FinalVote, NotarVote};
     use crate::consensus::{ConsensusMessage, EpochInfo};
     use crate::crypto::Hash;
     use crate::network::SimulatedNetwork;
@@ -520,7 +521,7 @@ mod tests {
                     assert_eq!(v.slot(), slot);
                     v
                 }
-                m => panic!("other msg: {m:?}"),
+                msg @ ConsensusMessage::Cert(_) => panic!("other msg: {msg:?}"),
             }
         }
     }
@@ -580,7 +581,7 @@ mod tests {
                         assert!(matches!(v, Vote::Skip(_)));
                         skipped_slots.push(v.slot());
                     }
-                    m => panic!("other msg: {m:?}"),
+                    msg @ ConsensusMessage::Cert(_) => panic!("other msg: {msg:?}"),
                 }
             }
         }
@@ -600,7 +601,10 @@ mod tests {
         let Vote::Notar(notar_vote) = vote else {
             unreachable!()
         };
-        let cert = Cert::Notar(NotarCert::new(&[notar_vote], ctx.epoch_info.validators()));
+        // a notar cert needs the votes of both validators
+        let hash = notar_vote.block_hash().clone();
+        let other_vote = NotarVote::new(slot, hash, &ctx.sks[1], ValidatorIndex::new(1));
+        let cert = Cert::Notar(NotarCert::new(&[notar_vote, other_vote], &ctx.epoch_info));
         ctx.pool_tx
             .send(PoolEvent::CertCreated(cert))
             .await
@@ -610,7 +614,7 @@ mod tests {
                 assert!(matches!(v, Vote::Final(_)));
                 assert_eq!(v.slot(), slot);
             }
-            m => panic!("other msg: {m:?}"),
+            msg @ ConsensusMessage::Cert(_) => panic!("other msg: {msg:?}"),
         }
     }
 
@@ -668,7 +672,7 @@ mod tests {
                     assert!(matches!(vote, Vote::Notar(_)));
                     assert!(vote.slot() == slot1 || vote.slot() == slot2);
                 }
-                m => panic!("other msg: {m:?}"),
+                msg @ ConsensusMessage::Cert(_) => panic!("other msg: {msg:?}"),
             };
         }
     }
@@ -735,7 +739,7 @@ mod tests {
             if let Ok(msg) = ctx.other_a2a.receive().await {
                 match msg {
                     ConsensusMessage::Vote(v) => assert!(matches!(v, Vote::Skip(_))),
-                    m => panic!("other msg: {m:?}"),
+                    msg @ ConsensusMessage::Cert(_) => panic!("other msg: {msg:?}"),
                 }
             }
         }
@@ -752,7 +756,7 @@ mod tests {
                 assert_eq!(v.slot(), block.0);
                 assert_eq!(v.block_hash(), Some(&block.1));
             }
-            m => panic!("other msg: {m:?}"),
+            msg @ ConsensusMessage::Cert(_) => panic!("other msg: {msg:?}"),
         }
     }
 
@@ -772,7 +776,7 @@ mod tests {
                 assert!(matches!(v, Vote::SkipFallback(_)));
                 assert_eq!(v.slot(), slot);
             }
-            m => panic!("other msg: {m:?}"),
+            msg @ ConsensusMessage::Cert(_) => panic!("other msg: {msg:?}"),
         }
     }
 
@@ -799,12 +803,10 @@ mod tests {
         assert!((0..=highest.inner()).all(|i| votor.slots.contains_key(&Slot::new(i))));
 
         // finalizing a mid-window slot should drop only the slots before its window
-        let Vote::Final(final_vote) =
-            Vote::new_final(finalized, &ctx.sks[1], ValidatorIndex::new(1))
-        else {
-            unreachable!()
-        };
-        let cert = Cert::Final(FinalCert::new(&[final_vote], ctx.epoch_info.validators()));
+        let final_votes: Vec<_> = (0..2)
+            .map(|v| FinalVote::new(finalized, &ctx.sks[v], ValidatorIndex::new(v as u64)))
+            .collect();
+        let cert = Cert::Final(FinalCert::new(&final_votes, &ctx.epoch_info));
         let event = PoolEvent::CertCreated(cert);
         votor.handle_pool_event(event).await;
         assert_eq!(votor.highest_final_cert_slot, finalized);

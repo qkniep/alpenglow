@@ -9,6 +9,7 @@
 mod finality_tracker;
 mod parent_ready_tracker;
 mod slot_state;
+mod slot_votes;
 mod sorted_vec;
 
 use std::collections::BTreeMap;
@@ -31,6 +32,22 @@ use crate::consensus::pool::finality_tracker::FinalizationEvent;
 use crate::crypto::merkle::BlockHash;
 use crate::types::SLOTS_PER_EPOCH;
 use crate::{BlockId, Slot, ValidatorIndex};
+
+/// Maximum number of slots ahead certificates are accepted.
+///
+/// Certificates are quorum-backed, hence unforgeable by a malicious minority,
+/// and there are only a handful per slot.
+/// Also, certificates are used to catch up after falling behind the chain.
+const MAX_CERT_SLOTS_AHEAD: u64 = 2 * SLOTS_PER_EPOCH;
+
+/// Maximum number of slots ahead individual votes are accepted.
+///
+/// Unlike a certificate, a vote carries only a single signature.
+/// Accepting votes far into the future is a memory-exhaustion DoS vector.
+const MAX_VOTE_SLOTS_AHEAD: u64 = 1024;
+
+// Votes must be accepted over a strictly narrower horizon than certificates.
+const _: () = assert!(MAX_VOTE_SLOTS_AHEAD < MAX_CERT_SLOTS_AHEAD);
 
 /// Events emitted by [`PoolImpl`] to [`Votor`].
 ///
@@ -197,8 +214,12 @@ impl PoolImpl {
                     slot
                 );
                 if matches!(cert, Cert::Notar(_)) {
-                    let finalization_event = self.finality_tracker.mark_notarized(block_id.clone());
-                    self.handle_finalization(finalization_event).await;
+                    self.assert_notar_matches_fast_final(slot);
+                    // completes slow finalization if the final cert came first
+                    if let Some(block) = self.slow_finalized_block(slot) {
+                        let finalization_event = self.finality_tracker.mark_finalized(block);
+                        self.handle_finalization(finalization_event).await;
+                    }
                 }
 
                 // potentially notify child waiting for safe-to-notar
@@ -228,14 +249,18 @@ impl PoolImpl {
             }
             Cert::FastFinal(ff_cert) => {
                 info!("fast finalized slot {slot}");
+                self.assert_notar_matches_fast_final(slot);
                 let hash = ff_cert.block_hash().clone();
-                let finalization_event = self.finality_tracker.mark_fast_finalized((slot, hash));
+                let finalization_event = self.finality_tracker.mark_finalized((slot, hash));
                 self.handle_finalization(finalization_event).await;
             }
             Cert::Final(_) => {
                 info!("slow finalized slot {slot}");
-                let finalization_event = self.finality_tracker.mark_finalized(slot);
-                self.handle_finalization(finalization_event).await;
+                // slow finalization also needs the notar cert, which may come later
+                if let Some(block) = self.slow_finalized_block(slot) {
+                    let finalization_event = self.finality_tracker.mark_finalized(block);
+                    self.handle_finalization(finalization_event).await;
+                }
             }
         }
 
@@ -304,19 +329,19 @@ impl PoolImpl {
         let mut votes = Vec::new();
         let own_id = self.epoch_info.own_id();
         for (_, slot_state) in self.slot_states.range(slots) {
-            if let Some(vote) = &slot_state.votes.finalize[own_id.as_usize()] {
+            if let Some(vote) = &slot_state.votes.finalize()[own_id.as_usize()] {
                 votes.push(Vote::Final(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.notar[own_id.as_usize()] {
+            if let Some(vote) = &slot_state.votes.notar()[own_id.as_usize()] {
                 votes.push(Vote::Notar(vote.clone()));
             }
-            for vote in slot_state.votes.notar_fallback[own_id.as_usize()].values() {
+            for vote in slot_state.votes.notar_fallback()[own_id.as_usize()].values() {
                 votes.push(Vote::NotarFallback(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.skip[own_id.as_usize()] {
+            if let Some(vote) = &slot_state.votes.skip()[own_id.as_usize()] {
                 votes.push(Vote::Skip(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.skip_fallback[own_id.as_usize()] {
+            if let Some(vote) = &slot_state.votes.skip_fallback()[own_id.as_usize()] {
                 votes.push(Vote::SkipFallback(vote.clone()));
             }
         }
@@ -367,6 +392,17 @@ impl PoolImpl {
             .and_then(|state| state.certificates.notar.as_ref().map(NotarCert::block_hash))
     }
 
+    /// Returns the block that is slow-finalized in the given slot, if any.
+    ///
+    /// Slow finalization needs both the slot's finalization certificate
+    /// and its notarization certificate, which may arrive in either order.
+    fn slow_finalized_block(&self, slot: Slot) -> Option<BlockId> {
+        let certs = &self.slot_states.get(&slot)?.certificates;
+        certs.finalize.as_ref()?;
+        let notar_cert = certs.notar.as_ref()?;
+        Some((slot, notar_cert.block_hash().clone()))
+    }
+
     /// Returns `true` iff the pool contains a (fast) finalization certificate for the slot.
     pub fn has_final_cert(&self, slot: Slot) -> bool {
         self.slot_states.get(&slot).is_some_and(|state| {
@@ -389,9 +425,46 @@ impl PoolImpl {
     }
 
     async fn handle_finalization(&mut self, event: FinalizationEvent) {
+        self.assert_consistent_with_certs(&event);
         let new_parents_ready = self.parent_ready_tracker.handle_finalization(event);
         self.send_parent_ready_events(new_parents_ready).await;
         self.prune();
+    }
+
+    /// Asserts that the notarization and fast-finalization certificates of `slot` agree.
+    ///
+    /// Together with slow finalization, which finalizes the notarized block by
+    /// definition, this ensures a directly finalized block is the slot's notarized block.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a consensus safety violation: the two certificates are for different blocks.
+    fn assert_notar_matches_fast_final(&self, slot: Slot) {
+        let Some(certs) = self.slot_states.get(&slot).map(|state| &state.certificates) else {
+            return;
+        };
+        if let (Some(notar_cert), Some(ff_cert)) = (&certs.notar, &certs.fast_finalize) {
+            assert_eq!(
+                notar_cert.block_hash(),
+                ff_cert.block_hash(),
+                "consensus safety violation"
+            );
+        }
+    }
+
+    /// Asserts that the slots newly decided by `event` agree with our certificates.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a consensus safety violation: a skipped slot that has a finalization certificate.
+    fn assert_consistent_with_certs(&self, event: &FinalizationEvent) {
+        // NOTE: An implicitly finalized block is deliberately not compared against
+        // the slot's notarization certificate. An equivocating leader can get one
+        // block notarized and another one notarized-fallback. As long as the slot
+        // has no finalization certificate, the chain may continue on either of them.
+        for slot in &event.implicitly_skipped {
+            assert!(!self.has_final_cert(*slot), "consensus safety violation");
+        }
     }
 
     async fn send_parent_ready_events(&self, parents: impl IntoIterator<Item = (Slot, BlockId)>) {
@@ -426,8 +499,7 @@ impl Pool for PoolImpl {
     async fn add_cert(&mut self, cert: ValidatedCert) -> Result<(), AddCertError> {
         // ignore old and far-in-the-future certificates
         let slot = cert.slot();
-        // TODO: set bounds exactly correctly
-        let slot_far_in_future = Slot::new(self.finalized_slot().inner() + 2 * SLOTS_PER_EPOCH);
+        let slot_far_in_future = Slot::new(self.finalized_slot().inner() + MAX_CERT_SLOTS_AHEAD);
         if slot < self.first_unpruned_slot() || slot >= slot_far_in_future {
             return Err(AddCertError::SlotOutOfBounds);
         }
@@ -459,8 +531,7 @@ impl Pool for PoolImpl {
     async fn add_vote(&mut self, vote: ValidatedVote) -> Result<(), AddVoteError> {
         // ignore old and far-in-the-future votes
         let slot = vote.slot();
-        // TODO: set bounds exactly correctly
-        let slot_far_in_future = Slot::new(self.finalized_slot().inner() + 2 * SLOTS_PER_EPOCH);
+        let slot_far_in_future = Slot::new(self.finalized_slot().inner() + MAX_VOTE_SLOTS_AHEAD);
         if slot < self.first_unpruned_slot() || slot >= slot_far_in_future {
             return Err(AddVoteError::SlotOutOfBounds);
         }
@@ -518,6 +589,7 @@ impl Pool for PoolImpl {
         let finalization_event = self
             .finality_tracker
             .add_parent(block_id.clone(), parent_id.clone());
+        self.assert_consistent_with_certs(&finalization_event);
         let new_parents_ready = self
             .parent_ready_tracker
             .handle_finalization(finalization_event);
@@ -547,7 +619,9 @@ impl Pool for PoolImpl {
     async fn recover_from_standstill(&self) {
         let slot = self.finalized_slot();
         let mut certs = self.get_final_certs(slot);
-        assert!(!certs.is_empty(), "no final cert");
+        // NOTE: Genesis is finalized by definition, so it has no final cert.
+        // The standstill can happen before the first finalization, e.g. at cluster start.
+        assert!(slot.is_genesis() || !certs.is_empty(), "no final cert");
         certs.extend(self.get_certs(slot.next()..));
         let votes = self.get_own_votes(slot.next()..);
 
@@ -593,6 +667,11 @@ impl Pool for PoolImpl {
 ///
 /// Returns an event count (certs + votor events + repair);
 /// only used as a [`std::hint::black_box`] sink.
+///
+/// # Panics
+///
+/// Panics if `votes` holds two votes that [`SlotState::add_vote`] would count twice,
+/// as the votes are not filtered through [`SlotState::should_ignore_vote`] here.
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub fn bench_replay_votes(
@@ -619,6 +698,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::ValidatorIndex;
     use crate::consensus::EpochInfo;
     use crate::consensus::cert::{FastFinalCert, NotarCert, SkipCert};
     use crate::consensus::vote::{NotarVote, SkipVote};
@@ -627,7 +707,6 @@ mod tests {
     use crate::crypto::merkle::GENESIS_BLOCK_HASH;
     use crate::test_utils::{generate_validators, random_block_id};
     use crate::types::SLOTS_PER_WINDOW;
-    use crate::{ValidatorIndex, ValidatorInfo};
 
     /// Wraps shared `EpochInfo` with a `ValidatorEpochInfo` for validator 0.
     fn wrap_epoch_info(epoch_info: EpochInfo) -> Arc<ValidatorEpochInfo> {
@@ -643,7 +722,11 @@ mod tests {
     }
 
     fn setup() -> TestContext {
-        let (sks, epoch_info) = generate_validators(11);
+        setup_with_validators(11)
+    }
+
+    fn setup_with_validators(num_validators: u64) -> TestContext {
+        let (sks, epoch_info) = generate_validators(num_validators);
         let epoch_info = wrap_epoch_info(epoch_info);
         let (votor_tx, votor_rx) = mpsc::channel(1024);
         let (repair_tx, _repair_rx) = mpsc::channel(1024);
@@ -658,11 +741,6 @@ mod tests {
     }
 
     impl TestContext {
-        /// Returns the validator set for the current epoch.
-        fn validators(&self) -> &[ValidatorInfo] {
-            self.epoch_info.epoch_info().validators()
-        }
-
         /// Verifies `vote` into a [`ValidatedVote`] and adds it to the pool.
         async fn add_vote(&mut self, vote: Vote) -> Result<(), AddVoteError> {
             // NOTE: signature-rejection is covered by the [`ValidatedVote`] tests
@@ -737,12 +815,20 @@ mod tests {
 
         /// Builds a notarization cert for `hash` in `slot` from the first `count` validators.
         fn notar_cert(&self, slot: Slot, hash: &BlockHash, count: u64) -> NotarCert {
-            NotarCert::try_new(&self.notar_votes(slot, hash, count), self.validators()).unwrap()
+            NotarCert::try_new(
+                &self.notar_votes(slot, hash, count),
+                self.epoch_info.epoch_info(),
+            )
+            .unwrap()
         }
 
         /// Builds a fast-finalization cert for `hash` in `slot` from the first `count` validators.
         fn fast_final_cert(&self, slot: Slot, hash: &BlockHash, count: u64) -> FastFinalCert {
-            FastFinalCert::try_new(&self.notar_votes(slot, hash, count), self.validators()).unwrap()
+            FastFinalCert::try_new(
+                &self.notar_votes(slot, hash, count),
+                self.epoch_info.epoch_info(),
+            )
+            .unwrap()
         }
 
         /// Fast-finalizes the given block by submitting a unanimous fast-final cert.
@@ -844,6 +930,135 @@ mod tests {
         ctx.add_final_votes(slot3, 0..6).await;
         assert!(!ctx.pool.has_final_cert(slot3));
         assert_eq!(ctx.pool.finalized_slot(), slot2);
+    }
+
+    #[tokio::test]
+    async fn redundant_final_cert_keeps_implicit_finalization() {
+        let mut ctx = setup();
+        let b1 = random_block_id(Slot::new(1));
+        let b2 = random_block_id(Slot::new(2));
+
+        // fast-finalize slot 2 (notar + fast-final certs) before its parent is known
+        ctx.add_notar_votes(b2.0, &b2.1, 0..11).await;
+        assert_eq!(ctx.pool.finalized_slot(), b2.0);
+        assert_eq!(ctx.pool.first_unpruned_slot(), Slot::genesis());
+        // the final votes that follow produce a redundant final cert
+        ctx.add_final_votes(b2.0, 0..11).await;
+
+        // learning the parent edge still implicitly finalizes slot 1,
+        // so pruning advances past both slots
+        ctx.pool.add_block(b2.clone(), b1).await;
+        assert_eq!(ctx.pool.first_unpruned_slot(), b2.0);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "consensus safety violation")]
+    async fn skipping_slot_with_final_cert_panics() {
+        let mut ctx = setup();
+        let b2 = random_block_id(Slot::new(2));
+        let b4 = random_block_id(Slot::new(4));
+        ctx.add_final_votes(Slot::new(3), 0..7).await;
+        // finalizing slot 4 with parent in slot 2 implicitly skips slot 3
+        ctx.pool.add_block(b4.clone(), b2).await;
+        ctx.fast_finalize(b4.0, &b4.1).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "consensus safety violation")]
+    async fn fast_finalizing_non_notarized_block_panics() {
+        let mut ctx = setup();
+        let notarized = random_block_id(Slot::new(2));
+        let other = random_block_id(Slot::new(2));
+        ctx.add_notar_votes(notarized.0, &notarized.1, 0..7).await;
+        ctx.fast_finalize(other.0, &other.1).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "consensus safety violation")]
+    async fn notar_cert_for_non_finalized_block_panics() {
+        let mut ctx = setup();
+        let finalized = random_block_id(Slot::new(2));
+        let other = random_block_id(Slot::new(2));
+        ctx.fast_finalize(finalized.0, &finalized.1).await;
+        let cert = ctx.notar_cert(other.0, &other.1, 7);
+        let _ = ctx.add_cert(Cert::Notar(cert)).await;
+    }
+
+    #[tokio::test]
+    async fn implicitly_finalizing_sibling_of_notarized_block() {
+        // 10 validators allow a 60% / 40% split of the notar votes
+        let mut ctx = setup_with_validators(10);
+        let next_window = Slot::windows().nth(1).unwrap();
+        let fork_slot = next_window.prev();
+        // all earlier slots are finalized
+        for slot in (1..fork_slot.inner()).map(Slot::new) {
+            ctx.add_notar_votes(slot, &GENESIS_BLOCK_HASH, 0..10).await;
+        }
+        let parent = (fork_slot.prev(), GENESIS_BLOCK_HASH);
+
+        // the leader of the window's last slot equivocates
+        let notarized = random_block_id(fork_slot);
+        let sibling = random_block_id(fork_slot);
+        ctx.pool.add_block(notarized.clone(), parent.clone()).await;
+        ctx.pool.add_block(sibling.clone(), parent).await;
+        ctx.add_notar_votes(fork_slot, &notarized.1, 0..6).await;
+        ctx.add_notar_votes(fork_slot, &sibling.1, 6..10).await;
+        assert_eq!(ctx.pool.get_notarized_block(fork_slot), Some(&notarized.1));
+        // having voted for the notarized block, we are told to notar-fallback the sibling
+        assert!(ctx.drained_safe_to_notar(fork_slot, &sibling.1));
+        ctx.add_notar_fallback_votes(fork_slot, &sibling.1, 0..6)
+            .await;
+        // both blocks are now valid parents for the next window,
+        // so finalizing either one is no safety violation
+        assert!(ctx.pool.is_parent_ready(next_window, &notarized));
+        assert!(ctx.pool.is_parent_ready(next_window, &sibling));
+
+        // the next leader builds on the sibling and its block is finalized
+        let child = random_block_id(next_window);
+        ctx.pool.add_block(child.clone(), sibling).await;
+        ctx.add_notar_votes(child.0, &child.1, 0..10).await;
+        assert_eq!(ctx.pool.finalized_slot(), next_window);
+        // the sibling is implicitly finalized, so all slots so far are decided
+        assert_eq!(ctx.pool.first_unpruned_slot(), next_window);
+    }
+
+    #[tokio::test]
+    async fn late_notar_cert_for_sibling_of_implicitly_finalized_block() {
+        let mut ctx = setup();
+        let next_window = Slot::windows().nth(1).unwrap();
+        let notarized = random_block_id(next_window.prev());
+        let sibling = random_block_id(next_window.prev());
+        let child = random_block_id(next_window);
+        // finalizing the child implicitly finalizes the sibling
+        ctx.pool.add_block(child.clone(), sibling).await;
+        ctx.fast_finalize(child.0, &child.1).await;
+        // after an equivocation, the other block can still get a notar cert,
+        // see `implicitly_finalizing_sibling_of_notarized_block`
+        let cert = ctx.notar_cert(notarized.0, &notarized.1, 7);
+        assert_eq!(ctx.add_cert(Cert::Notar(cert)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn late_notar_cert_agreeing_with_decision() {
+        let mut ctx = setup();
+        let b2 = random_block_id(Slot::new(2));
+        let b3 = random_block_id(Slot::new(3));
+        let b4 = random_block_id(Slot::new(4));
+        // finalizing slot 4 with parent in slot 2 implicitly skips slot 3,
+        // slot 1 stays undecided so none of these slots are pruned
+        ctx.pool.add_block(b4.clone(), b2.clone()).await;
+        ctx.fast_finalize(b4.0, &b4.1).await;
+        assert_eq!(ctx.pool.first_unpruned_slot(), Slot::genesis());
+
+        // notar certs for the directly and the implicitly finalized block
+        for (slot, hash) in [&b4, &b2] {
+            let cert = ctx.notar_cert(*slot, hash, 7);
+            assert_eq!(ctx.add_cert(Cert::Notar(cert)).await, Ok(()));
+        }
+        // a block can be notarized and still end up skipped
+        let cert = ctx.notar_cert(b3.0, &b3.1, 7);
+        assert_eq!(ctx.add_cert(Cert::Notar(cert)).await, Ok(()));
+        assert_eq!(ctx.pool.finalized_slot(), b4.0);
     }
 
     #[tokio::test]
@@ -1172,7 +1387,7 @@ mod tests {
         let skip_votes: Vec<SkipVote> = (0..11)
             .map(|v| SkipVote::new(second_slot, &ctx.sks[v as usize], ValidatorIndex::new(v)))
             .collect();
-        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.validators()).unwrap();
+        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.epoch_info.epoch_info()).unwrap();
         assert_eq!(ctx.add_cert(Cert::Skip(skip_cert.clone())).await, Ok(()));
 
         // inserting same certs again should fail
@@ -1220,6 +1435,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vote_window_narrower_than_cert_window() {
+        let mut ctx = setup();
+        let frontier = ctx.pool.finalized_slot();
+
+        // a vote exactly at the horizon is out of bounds; one slot below is fine
+        let horizon = Slot::new(frontier.inner() + MAX_VOTE_SLOTS_AHEAD);
+        let at_horizon = Vote::new_final(horizon, &ctx.sks[0], ValidatorIndex::new(0));
+        assert_eq!(
+            ctx.add_vote(at_horizon).await,
+            Err(AddVoteError::SlotOutOfBounds)
+        );
+        let below = Vote::new_final(horizon.prev(), &ctx.sks[0], ValidatorIndex::new(0));
+        assert_eq!(ctx.add_vote(below).await, Ok(()));
+
+        // a slot beyond the vote window but still within the (wider) cert window:
+        // the vote is rejected, but a quorum-backed certificate is still accepted
+        let band = Slot::new(frontier.inner() + MAX_VOTE_SLOTS_AHEAD + SLOTS_PER_WINDOW);
+        let vote = Vote::new_final(band, &ctx.sks[0], ValidatorIndex::new(0));
+        assert_eq!(ctx.add_vote(vote).await, Err(AddVoteError::SlotOutOfBounds));
+
+        let skip_votes: Vec<SkipVote> = (0..11)
+            .map(|v| SkipVote::new(band, &ctx.sks[v as usize], ValidatorIndex::new(v)))
+            .collect();
+        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.epoch_info.epoch_info()).unwrap();
+        assert_eq!(ctx.add_cert(Cert::Skip(skip_cert)).await, Ok(()));
+    }
+
+    #[tokio::test]
     async fn out_of_bounds_certs() {
         let mut ctx = setup();
 
@@ -1241,7 +1484,8 @@ mod tests {
                     )
                 })
                 .collect();
-            let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.validators()).unwrap();
+            let skip_cert =
+                SkipCert::try_new(&skip_votes, &[], ctx.epoch_info.epoch_info()).unwrap();
             assert_eq!(
                 ctx.add_cert(Cert::Skip(skip_cert.clone())).await,
                 Err(AddCertError::SlotOutOfBounds)
@@ -1253,7 +1497,7 @@ mod tests {
         let skip_votes: Vec<SkipVote> = (0..11)
             .map(|v| SkipVote::new(slot, &ctx.sks[v as usize], ValidatorIndex::new(v)))
             .collect();
-        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.validators()).unwrap();
+        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.epoch_info.epoch_info()).unwrap();
         assert_eq!(
             ctx.add_cert(Cert::Skip(skip_cert.clone())).await,
             Err(AddCertError::SlotOutOfBounds)
@@ -1353,6 +1597,44 @@ mod tests {
                 unreachable!("unexpected vote {vote:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn standstill_recovery_before_first_finalization() {
+        let mut ctx = setup();
+
+        // we vote for slot 1, see a notarization for slot 2, nothing is finalized
+        let slot1 = Slot::genesis().next();
+        let hash1: BlockHash = Hash::random_for_test().into();
+        ctx.add_notar_votes(slot1, &hash1, 0..1).await;
+        let slot2 = slot1.next();
+        let hash2: BlockHash = Hash::random_for_test().into();
+        ctx.add_notar_votes(slot2, &hash2, 0..7).await;
+        assert_eq!(ctx.pool.finalized_slot(), Slot::genesis());
+
+        // initiate standstill
+        ctx.pool.recover_from_standstill().await;
+
+        // wait for standstill event
+        let (slot, certs, votes) = loop {
+            match ctx.votor_rx.recv().await.unwrap() {
+                PoolEvent::Standstill(slot, certs, votes) => break (slot, certs, votes),
+                PoolEvent::CertCreated(_) => {}
+                event => unreachable!("unexpected event {event:?}"),
+            }
+        };
+
+        // check against expected response: there is no final cert yet,
+        // so everything after genesis is re-broadcast
+        assert_eq!(slot, slot1);
+        assert!(certs.iter().any(|cert| matches!(cert, Cert::Notar(_))));
+        assert!(certs.iter().all(|cert| cert.slot() == slot2));
+        assert_eq!(votes.len(), 2);
+        assert!(
+            votes
+                .iter()
+                .all(|vote| vote.signer() == ValidatorIndex::new(0))
+        );
     }
 
     #[tokio::test]
