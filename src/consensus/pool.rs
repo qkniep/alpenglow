@@ -692,6 +692,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::ValidatorIndex;
     use crate::consensus::EpochInfo;
     use crate::consensus::cert::{FastFinalCert, NotarCert, SkipCert};
     use crate::consensus::vote::{NotarVote, SkipVote};
@@ -700,7 +701,6 @@ mod tests {
     use crate::crypto::merkle::GENESIS_BLOCK_HASH;
     use crate::test_utils::{generate_validators, random_block_id};
     use crate::types::SLOTS_PER_WINDOW;
-    use crate::{ValidatorIndex, ValidatorInfo};
 
     /// Wraps shared `EpochInfo` with a `ValidatorEpochInfo` for validator 0.
     fn wrap_epoch_info(epoch_info: EpochInfo) -> Arc<ValidatorEpochInfo> {
@@ -735,11 +735,6 @@ mod tests {
     }
 
     impl TestContext {
-        /// Returns the validator set for the current epoch.
-        fn validators(&self) -> &[ValidatorInfo] {
-            self.epoch_info.epoch_info().validators()
-        }
-
         /// Verifies `vote` into a [`ValidatedVote`] and adds it to the pool.
         async fn add_vote(&mut self, vote: Vote) -> Result<(), AddVoteError> {
             // NOTE: signature-rejection is covered by the [`ValidatedVote`] tests
@@ -814,12 +809,20 @@ mod tests {
 
         /// Builds a notarization cert for `hash` in `slot` from the first `count` validators.
         fn notar_cert(&self, slot: Slot, hash: &BlockHash, count: u64) -> NotarCert {
-            NotarCert::try_new(&self.notar_votes(slot, hash, count), self.validators()).unwrap()
+            NotarCert::try_new(
+                &self.notar_votes(slot, hash, count),
+                self.epoch_info.epoch_info(),
+            )
+            .unwrap()
         }
 
         /// Builds a fast-finalization cert for `hash` in `slot` from the first `count` validators.
         fn fast_final_cert(&self, slot: Slot, hash: &BlockHash, count: u64) -> FastFinalCert {
-            FastFinalCert::try_new(&self.notar_votes(slot, hash, count), self.validators()).unwrap()
+            FastFinalCert::try_new(
+                &self.notar_votes(slot, hash, count),
+                self.epoch_info.epoch_info(),
+            )
+            .unwrap()
         }
 
         /// Fast-finalizes the given block by submitting a unanimous fast-final cert.
@@ -1378,7 +1381,7 @@ mod tests {
         let skip_votes: Vec<SkipVote> = (0..11)
             .map(|v| SkipVote::new(second_slot, &ctx.sks[v as usize], ValidatorIndex::new(v)))
             .collect();
-        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.validators()).unwrap();
+        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.epoch_info.epoch_info()).unwrap();
         assert_eq!(ctx.add_cert(Cert::Skip(skip_cert.clone())).await, Ok(()));
 
         // inserting same certs again should fail
@@ -1449,7 +1452,7 @@ mod tests {
         let skip_votes: Vec<SkipVote> = (0..11)
             .map(|v| SkipVote::new(band, &ctx.sks[v as usize], ValidatorIndex::new(v)))
             .collect();
-        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.validators()).unwrap();
+        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.epoch_info.epoch_info()).unwrap();
         assert_eq!(ctx.add_cert(Cert::Skip(skip_cert)).await, Ok(()));
     }
 
@@ -1475,7 +1478,8 @@ mod tests {
                     )
                 })
                 .collect();
-            let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.validators()).unwrap();
+            let skip_cert =
+                SkipCert::try_new(&skip_votes, &[], ctx.epoch_info.epoch_info()).unwrap();
             assert_eq!(
                 ctx.add_cert(Cert::Skip(skip_cert.clone())).await,
                 Err(AddCertError::SlotOutOfBounds)
@@ -1487,7 +1491,7 @@ mod tests {
         let skip_votes: Vec<SkipVote> = (0..11)
             .map(|v| SkipVote::new(slot, &ctx.sks[v as usize], ValidatorIndex::new(v)))
             .collect();
-        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.validators()).unwrap();
+        let skip_cert = SkipCert::try_new(&skip_votes, &[], ctx.epoch_info.epoch_info()).unwrap();
         assert_eq!(
             ctx.add_cert(Cert::Skip(skip_cert.clone())).await,
             Err(AddCertError::SlotOutOfBounds)

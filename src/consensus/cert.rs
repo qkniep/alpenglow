@@ -21,6 +21,8 @@ pub enum CertError {
     SlotMismatch,
     #[error("votes for different block hashes found during aggregation")]
     BlockHashMismatch,
+    #[error("votes do not meet the stake threshold")]
+    InsufficientStake,
 }
 
 /// Certificate types used for the consensus protocol.
@@ -176,12 +178,15 @@ impl NotarCert {
     ///
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
     /// - [`CertError::BlockHashMismatch`] if the votes have different block hashes.
+    /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
+    ///   see [`Self::check_threshold`].
     ///
     /// # Panics
     ///
     /// - Panics if `votes` is empty.
-    /// - Panics if a signer of a vote is missing from `validators`.
-    pub fn try_new(votes: &[NotarVote], validators: &[ValidatorInfo]) -> Result<Self, CertError> {
+    /// - Panics if a signer of a vote is missing from `epoch_info`.
+    pub fn try_new(votes: &[NotarVote], epoch_info: &EpochInfo) -> Result<Self, CertError> {
+        let validators = epoch_info.validators();
         let slot = votes[0].slot();
         let block_hash = votes[0].block_hash().clone();
 
@@ -199,12 +204,16 @@ impl NotarCert {
             .map(|v| validators[v.signer().as_usize()].stake)
             .sum();
 
-        Ok(Self {
+        let cert = Self {
             slot,
             block_hash,
             agg_sig,
             stake,
-        })
+        };
+        if !cert.check_threshold(epoch_info) {
+            return Err(CertError::InsufficientStake);
+        }
+        Ok(cert)
     }
 
     /// Creates a new notarization certificate.
@@ -212,8 +221,26 @@ impl NotarCert {
     /// # Panics
     ///
     /// Panics if `try_new` returns an error.
-    pub fn new(votes: &[NotarVote], validators: &[ValidatorInfo]) -> Self {
-        Self::try_new(votes, validators).expect("votes should form a valid certificate")
+    pub fn new(votes: &[NotarVote], epoch_info: &EpochInfo) -> Self {
+        Self::try_new(votes, epoch_info).expect("votes should form a valid certificate")
+    }
+
+    /// Creates a notarization certificate without performing any checks.
+    ///
+    /// Lets tests assemble the arbitrary certificates a malicious peer could send.
+    #[cfg(test)]
+    pub(crate) const fn new_unchecked(
+        slot: Slot,
+        block_hash: BlockHash,
+        agg_sig: AggregateSignature,
+        stake: Stake,
+    ) -> Self {
+        Self {
+            slot,
+            block_hash,
+            agg_sig,
+            stake,
+        }
     }
 
     /// Checks that the stake threshold is met.
@@ -265,16 +292,19 @@ impl NotarFallbackCert {
     ///
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
     /// - [`CertError::BlockHashMismatch`] if the votes have different block hashes.
+    /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
+    ///   see [`Self::check_threshold`].
     ///
     /// # Panics
     ///
     /// - Panics if both `notar_votes` and `nf_votes` are empty.
-    /// - Panics if a signer of a vote is missing from `validators`.
+    /// - Panics if a signer of a vote is missing from `epoch_info`.
     pub fn try_new(
         notar_votes: &[NotarVote],
         nf_votes: &[NotarFallbackVote],
-        validators: &[ValidatorInfo],
+        epoch_info: &EpochInfo,
     ) -> Result<Self, CertError> {
+        let validators = epoch_info.validators();
         let (slot, block_hash) = if let Some(v) = notar_votes.first() {
             (v.slot(), v.block_hash().clone())
         } else {
@@ -319,13 +349,17 @@ impl NotarFallbackCert {
             Some(aggsig_from_votes(nf_votes, validators))
         };
 
-        Ok(Self {
+        let cert = Self {
             slot,
             block_hash,
             agg_sig_notar,
             agg_sig_notar_fallback,
             stake,
-        })
+        };
+        if !cert.check_threshold(epoch_info) {
+            return Err(CertError::InsufficientStake);
+        }
+        Ok(cert)
     }
 
     /// Creates a new notar-fallback certificate.
@@ -336,9 +370,9 @@ impl NotarFallbackCert {
     pub fn new(
         notar_votes: &[NotarVote],
         nf_votes: &[NotarFallbackVote],
-        validators: &[ValidatorInfo],
+        epoch_info: &EpochInfo,
     ) -> Self {
-        Self::try_new(notar_votes, nf_votes, validators)
+        Self::try_new(notar_votes, nf_votes, epoch_info)
             .expect("votes should form a valid certificate")
     }
 
@@ -410,16 +444,19 @@ impl SkipCert {
     /// # Errors
     ///
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
+    /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
+    ///   see [`Self::check_threshold`].
     ///
     /// # Panics
     ///
     /// - Panics if both `skip_votes` and `sf_votes` are empty.
-    /// - Panics if a signer of a vote is missing from `validators`.
+    /// - Panics if a signer of a vote is missing from `epoch_info`.
     pub fn try_new(
         skip_votes: &[SkipVote],
         sf_votes: &[SkipFallbackVote],
-        validators: &[ValidatorInfo],
+        epoch_info: &EpochInfo,
     ) -> Result<Self, CertError> {
+        let validators = epoch_info.validators();
         let slot = if let Some(v) = skip_votes.first() {
             v.slot()
         } else {
@@ -459,12 +496,16 @@ impl SkipCert {
             Some(aggsig_from_votes(sf_votes, validators))
         };
 
-        Ok(Self {
+        let cert = Self {
             slot,
             agg_sig_skip,
             agg_sig_skip_fallback,
             stake,
-        })
+        };
+        if !cert.check_threshold(epoch_info) {
+            return Err(CertError::InsufficientStake);
+        }
+        Ok(cert)
     }
 
     /// Creates a new skip certificate.
@@ -475,9 +516,9 @@ impl SkipCert {
     pub fn new(
         skip_votes: &[SkipVote],
         sf_votes: &[SkipFallbackVote],
-        validators: &[ValidatorInfo],
+        epoch_info: &EpochInfo,
     ) -> Self {
-        Self::try_new(skip_votes, sf_votes, validators)
+        Self::try_new(skip_votes, sf_votes, epoch_info)
             .expect("votes should form a valid certificate")
     }
 
@@ -542,12 +583,15 @@ impl FastFinalCert {
     ///
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
     /// - [`CertError::BlockHashMismatch`] if the votes have different block hashes.
+    /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
+    ///   see [`Self::check_threshold`].
     ///
     /// # Panics
     ///
     /// - Panics if `votes` is empty.
-    /// - Panics if a signer of a vote is missing from `validators`.
-    pub fn try_new(votes: &[NotarVote], validators: &[ValidatorInfo]) -> Result<Self, CertError> {
+    /// - Panics if a signer of a vote is missing from `epoch_info`.
+    pub fn try_new(votes: &[NotarVote], epoch_info: &EpochInfo) -> Result<Self, CertError> {
+        let validators = epoch_info.validators();
         let slot = votes[0].slot();
         let block_hash = votes[0].block_hash().clone();
 
@@ -565,12 +609,16 @@ impl FastFinalCert {
             .map(|v| validators[v.signer().as_usize()].stake)
             .sum();
 
-        Ok(Self {
+        let cert = Self {
             slot,
             block_hash,
             agg_sig,
             stake,
-        })
+        };
+        if !cert.check_threshold(epoch_info) {
+            return Err(CertError::InsufficientStake);
+        }
+        Ok(cert)
     }
 
     /// Creates a new fast finalization certificate.
@@ -578,8 +626,8 @@ impl FastFinalCert {
     /// # Panics
     ///
     /// Panics if `try_new` returns an error.
-    pub fn new(votes: &[NotarVote], validators: &[ValidatorInfo]) -> Self {
-        Self::try_new(votes, validators).expect("votes should form a valid certificate")
+    pub fn new(votes: &[NotarVote], epoch_info: &EpochInfo) -> Self {
+        Self::try_new(votes, epoch_info).expect("votes should form a valid certificate")
     }
 
     /// Checks that the stake threshold is met.
@@ -625,12 +673,15 @@ impl FinalCert {
     /// # Errors
     ///
     /// - [`CertError::SlotMismatch`] if the votes have different slots.
+    /// - [`CertError::InsufficientStake`] if the votes do not meet the stake threshold,
+    ///   see [`Self::check_threshold`].
     ///
     /// # Panics
     ///
     /// - Panics if `votes` is empty.
-    /// - Panics if a signer of a vote is missing from `validators`.
-    pub fn try_new(votes: &[FinalVote], validators: &[ValidatorInfo]) -> Result<Self, CertError> {
+    /// - Panics if a signer of a vote is missing from `epoch_info`.
+    pub fn try_new(votes: &[FinalVote], epoch_info: &EpochInfo) -> Result<Self, CertError> {
+        let validators = epoch_info.validators();
         let slot = votes[0].slot();
 
         for vote in votes {
@@ -645,11 +696,15 @@ impl FinalCert {
             .map(|v| validators[v.signer().as_usize()].stake)
             .sum();
 
-        Ok(Self {
+        let cert = Self {
             slot,
             agg_sig,
             stake,
-        })
+        };
+        if !cert.check_threshold(epoch_info) {
+            return Err(CertError::InsufficientStake);
+        }
+        Ok(cert)
     }
 
     /// Creates a new finalization certificate.
@@ -657,8 +712,8 @@ impl FinalCert {
     /// # Panics
     ///
     /// Panics if `try_new` returns an error.
-    pub fn new(votes: &[FinalVote], validators: &[ValidatorInfo]) -> Self {
-        Self::try_new(votes, validators).expect("votes should form a valid certificate")
+    pub fn new(votes: &[FinalVote], epoch_info: &EpochInfo) -> Self {
+        Self::try_new(votes, epoch_info).expect("votes should form a valid certificate")
     }
 
     /// Checks that the stake threshold is met.
@@ -704,7 +759,7 @@ mod tests {
     use crate::crypto::{Hash, signature};
     use crate::network::dontcare_sockaddr;
 
-    fn create_signers(signers: u64) -> (Vec<SecretKey>, Vec<ValidatorInfo>) {
+    fn create_signers(signers: u64) -> (Vec<SecretKey>, EpochInfo) {
         let mut sks = Vec::new();
         let mut voting_sks = Vec::new();
         let mut info = Vec::new();
@@ -724,7 +779,7 @@ mod tests {
             });
         }
 
-        (voting_sks, info)
+        (voting_sks, EpochInfo::new(info))
     }
 
     fn create_notar_votes(
@@ -771,12 +826,11 @@ mod tests {
             .collect()
     }
 
-    fn check_full_cert(cert: Cert, info: &[ValidatorInfo]) {
-        let total_stake: Stake = info.iter().map(|v| v.stake).sum();
-        assert!(cert.check_sig(info));
-        assert_eq!(cert.stake(), total_stake);
+    fn check_full_cert(cert: Cert, epoch_info: &EpochInfo) {
+        assert!(cert.check_sig(epoch_info.validators()));
+        assert_eq!(cert.stake(), epoch_info.total_stake());
         let signers: HashSet<_> = cert.signers().collect();
-        for v in info {
+        for v in epoch_info.validators() {
             assert!(cert.is_signer(v.id));
             assert!(signers.contains(&v.id));
         }
@@ -784,37 +838,37 @@ mod tests {
 
     #[test]
     fn create() {
-        let (sks, info) = create_signers(100);
+        let (sks, epoch_info) = create_signers(100);
 
         let votes = create_notar_votes(Slot::genesis(), &GENESIS_BLOCK_HASH, &sks, 0);
-        let res = NotarCert::try_new(&votes, &info);
+        let res = NotarCert::try_new(&votes, &epoch_info);
         assert!(res.is_ok());
-        check_full_cert(Cert::Notar(res.unwrap()), &info);
+        check_full_cert(Cert::Notar(res.unwrap()), &epoch_info);
 
         let nf_votes = create_nf_votes(Slot::genesis(), &GENESIS_BLOCK_HASH, &sks, 0);
-        let res = NotarFallbackCert::try_new(&[], &nf_votes, &info);
+        let res = NotarFallbackCert::try_new(&[], &nf_votes, &epoch_info);
         assert!(res.is_ok());
-        check_full_cert(Cert::NotarFallback(res.unwrap()), &info);
+        check_full_cert(Cert::NotarFallback(res.unwrap()), &epoch_info);
 
         let skip_votes = create_skip_votes(Slot::genesis(), &sks, 0);
-        let res = SkipCert::try_new(&skip_votes, &[], &info);
+        let res = SkipCert::try_new(&skip_votes, &[], &epoch_info);
         assert!(res.is_ok());
-        check_full_cert(Cert::Skip(res.unwrap()), &info);
+        check_full_cert(Cert::Skip(res.unwrap()), &epoch_info);
 
         let votes = create_notar_votes(Slot::genesis(), &GENESIS_BLOCK_HASH, &sks, 0);
-        let res = FastFinalCert::try_new(&votes, &info);
+        let res = FastFinalCert::try_new(&votes, &epoch_info);
         assert!(res.is_ok());
-        check_full_cert(Cert::FastFinal(res.unwrap()), &info);
+        check_full_cert(Cert::FastFinal(res.unwrap()), &epoch_info);
 
         let votes = create_final_votes(Slot::genesis(), &sks, 0);
-        let res = FinalCert::try_new(&votes, &info);
+        let res = FinalCert::try_new(&votes, &epoch_info);
         assert!(res.is_ok());
-        check_full_cert(Cert::Final(res.unwrap()), &info);
+        check_full_cert(Cert::Final(res.unwrap()), &epoch_info);
     }
 
     #[test]
     fn mixed_notar_fallback() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
 
         // one notar + one notar-fallback
         let notar_votes = vec![NotarVote::new(
@@ -829,15 +883,15 @@ mod tests {
             &sks[1],
             ValidatorIndex::new(1),
         )];
-        let res = NotarFallbackCert::try_new(&notar_votes, &nf_votes, &info);
+        let res = NotarFallbackCert::try_new(&notar_votes, &nf_votes, &epoch_info);
         assert!(res.is_ok());
         let cert = Cert::NotarFallback(res.unwrap());
-        check_full_cert(cert, &info);
+        check_full_cert(cert, &epoch_info);
     }
 
     #[test]
     fn mixed_skip() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
 
         // one skip + one skip-fallback
         let skip_votes = vec![SkipVote::new(
@@ -850,21 +904,21 @@ mod tests {
             &sks[1],
             ValidatorIndex::new(1),
         )];
-        let res = SkipCert::try_new(&skip_votes, &sf_votes, &info);
+        let res = SkipCert::try_new(&skip_votes, &sf_votes, &epoch_info);
         assert!(res.is_ok());
         let cert = Cert::Skip(res.unwrap());
-        check_full_cert(cert, &info);
+        check_full_cert(cert, &epoch_info);
     }
 
     #[test]
     fn notar_failure_cases() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // slot mismatch
         let vote1 = NotarVote::new(Slot::new(1), hash.clone(), &sks[0], ValidatorIndex::new(0));
         let vote2 = NotarVote::new(Slot::new(2), hash.clone(), &sks[1], ValidatorIndex::new(1));
-        let res = NotarCert::try_new(&[vote1, vote2], &info);
+        let res = NotarCert::try_new(&[vote1, vote2], &epoch_info);
         assert_eq!(res.err(), Some(CertError::SlotMismatch));
 
         // block hash mismatch
@@ -875,13 +929,13 @@ mod tests {
             &sks[1],
             ValidatorIndex::new(1),
         );
-        let res = NotarCert::try_new(&[vote1, vote2], &info);
+        let res = NotarCert::try_new(&[vote1, vote2], &epoch_info);
         assert_eq!(res.err(), Some(CertError::BlockHashMismatch));
     }
 
     #[test]
     fn notar_fallback_failure_cases() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // slot mismatch in notar-fallback votes
@@ -889,14 +943,14 @@ mod tests {
             NotarFallbackVote::new(Slot::new(1), hash.clone(), &sks[0], ValidatorIndex::new(0));
         let vote2 =
             NotarFallbackVote::new(Slot::new(2), hash.clone(), &sks[1], ValidatorIndex::new(1));
-        let res = NotarFallbackCert::try_new(&[], &[vote1, vote2], &info);
+        let res = NotarFallbackCert::try_new(&[], &[vote1, vote2], &epoch_info);
         assert_eq!(res.err(), Some(CertError::SlotMismatch));
 
         // slot mismatch: notar vote in different slot than notar-fallback
         let nv = NotarVote::new(Slot::new(2), hash.clone(), &sks[0], ValidatorIndex::new(0));
         let nfv =
             NotarFallbackVote::new(Slot::new(1), hash.clone(), &sks[1], ValidatorIndex::new(1));
-        let res = NotarFallbackCert::try_new(&[nv], &[nfv], &info);
+        let res = NotarFallbackCert::try_new(&[nv], &[nfv], &epoch_info);
         assert_eq!(res.err(), Some(CertError::SlotMismatch));
 
         // block hash mismatch in notar-fallback votes
@@ -907,36 +961,36 @@ mod tests {
             &sks[1],
             ValidatorIndex::new(1),
         );
-        let res = NotarFallbackCert::try_new(&[], &[vote1, vote2], &info);
+        let res = NotarFallbackCert::try_new(&[], &[vote1, vote2], &epoch_info);
         assert_eq!(res.err(), Some(CertError::BlockHashMismatch));
     }
 
     #[test]
     fn skip_failure_cases() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
 
         // slot mismatch in skip votes
         let vote1 = SkipVote::new(Slot::new(1), &sks[0], ValidatorIndex::new(0));
         let vote2 = SkipVote::new(Slot::new(2), &sks[1], ValidatorIndex::new(1));
-        let res = SkipCert::try_new(&[vote1, vote2], &[], &info);
+        let res = SkipCert::try_new(&[vote1, vote2], &[], &epoch_info);
         assert_eq!(res.err(), Some(CertError::SlotMismatch));
 
         // slot mismatch: skip-fallback in different slot than skip
         let sv = SkipVote::new(Slot::new(2), &sks[0], ValidatorIndex::new(0));
         let sfv = SkipFallbackVote::new(Slot::new(1), &sks[1], ValidatorIndex::new(1));
-        let res = SkipCert::try_new(&[sv], &[sfv], &info);
+        let res = SkipCert::try_new(&[sv], &[sfv], &epoch_info);
         assert_eq!(res.err(), Some(CertError::SlotMismatch));
     }
 
     #[test]
     fn fast_final_failure_cases() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // slot mismatch
         let vote1 = NotarVote::new(Slot::new(1), hash.clone(), &sks[0], ValidatorIndex::new(0));
         let vote2 = NotarVote::new(Slot::new(2), hash.clone(), &sks[1], ValidatorIndex::new(1));
-        let res = FastFinalCert::try_new(&[vote1, vote2], &info);
+        let res = FastFinalCert::try_new(&[vote1, vote2], &epoch_info);
         assert_eq!(res.err(), Some(CertError::SlotMismatch));
 
         // block hash mismatch
@@ -947,192 +1001,187 @@ mod tests {
             &sks[1],
             ValidatorIndex::new(1),
         );
-        let res = FastFinalCert::try_new(&[vote1, vote2], &info);
+        let res = FastFinalCert::try_new(&[vote1, vote2], &epoch_info);
         assert_eq!(res.err(), Some(CertError::BlockHashMismatch));
     }
 
     #[test]
     fn final_failure_cases() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
 
         // slot mismatch
         let vote1 = FinalVote::new(Slot::new(1), &sks[0], ValidatorIndex::new(0));
         let vote2 = FinalVote::new(Slot::new(2), &sks[1], ValidatorIndex::new(1));
-        let res = FinalCert::try_new(&[vote1, vote2], &info);
+        let res = FinalCert::try_new(&[vote1, vote2], &epoch_info);
         assert_eq!(res.err(), Some(CertError::SlotMismatch));
     }
 
     #[test]
     fn notar_stake_threshold() {
-        let (sks, info) = create_signers(11);
-        let epoch = EpochInfo::new(info.clone());
+        let (sks, epoch_info) = create_signers(11);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // 7/11 enough for 60% threshold
         let votes = create_notar_votes(Slot::new(1), &hash, &sks[..7], 0);
-        let cert = NotarCert::try_new(&votes, &info).unwrap();
-        assert!(cert.check_threshold(&epoch));
+        let res = NotarCert::try_new(&votes, &epoch_info);
+        assert!(res.is_ok());
 
         // 6/11 NOT enough for 60% threshold
         let votes = create_notar_votes(Slot::new(1), &hash, &sks[..6], 0);
-        let cert = NotarCert::try_new(&votes, &info).unwrap();
-        assert!(!cert.check_threshold(&epoch));
+        let res = NotarCert::try_new(&votes, &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
     }
 
     #[test]
     fn notar_fallback_stake_threshold() {
-        let (sks, info) = create_signers(11);
-        let epoch = EpochInfo::new(info.clone());
+        let (sks, epoch_info) = create_signers(11);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // 7/11 enough for 60% threshold (mixed notar + notar-fallback)
         let notar_votes = create_notar_votes(Slot::new(1), &hash, &sks[..4], 0);
         let nf_votes = create_nf_votes(Slot::new(1), &hash, &sks[4..7], 4);
-        let cert = NotarFallbackCert::try_new(&notar_votes, &nf_votes, &info).unwrap();
-        assert!(cert.check_threshold(&epoch));
+        let res = NotarFallbackCert::try_new(&notar_votes, &nf_votes, &epoch_info);
+        assert!(res.is_ok());
 
         // 6/11 NOT enough for 60% threshold
         let notar_votes = create_notar_votes(Slot::new(1), &hash, &sks[..3], 0);
         let nf_votes = create_nf_votes(Slot::new(1), &hash, &sks[3..6], 3);
-        let cert = NotarFallbackCert::try_new(&notar_votes, &nf_votes, &info).unwrap();
-        assert!(!cert.check_threshold(&epoch));
+        let res = NotarFallbackCert::try_new(&notar_votes, &nf_votes, &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
     }
 
     #[test]
     fn skip_stake_threshold() {
-        let (sks, info) = create_signers(11);
-        let epoch = EpochInfo::new(info.clone());
+        let (sks, epoch_info) = create_signers(11);
 
         // 7/11 enough for 60% threshold
         let votes = create_skip_votes(Slot::new(1), &sks[..7], 0);
-        let cert = SkipCert::try_new(&votes, &[], &info).unwrap();
-        assert!(cert.check_threshold(&epoch));
+        let res = SkipCert::try_new(&votes, &[], &epoch_info);
+        assert!(res.is_ok());
 
         // 6/11 NOT enough for 60% threshold
         let votes = create_skip_votes(Slot::new(1), &sks[..6], 0);
-        let cert = SkipCert::try_new(&votes, &[], &info).unwrap();
-        assert!(!cert.check_threshold(&epoch));
+        let res = SkipCert::try_new(&votes, &[], &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
     }
 
     #[test]
     fn final_stake_threshold() {
-        let (sks, info) = create_signers(11);
-        let epoch = EpochInfo::new(info.clone());
+        let (sks, epoch_info) = create_signers(11);
 
         // 7/11 enough for 60% threshold
         let votes = create_final_votes(Slot::new(1), &sks[..7], 0);
-        let cert = FinalCert::try_new(&votes, &info).unwrap();
-        assert!(cert.check_threshold(&epoch));
+        let res = FinalCert::try_new(&votes, &epoch_info);
+        assert!(res.is_ok());
 
         // 6/11 NOT enough for 60% threshold
         let votes = create_final_votes(Slot::new(1), &sks[..6], 0);
-        let cert = FinalCert::try_new(&votes, &info).unwrap();
-        assert!(!cert.check_threshold(&epoch));
+        let res = FinalCert::try_new(&votes, &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
     }
 
     #[test]
     fn fast_final_stake_threshold() {
-        let (sks, info) = create_signers(11);
-        let epoch = EpochInfo::new(info.clone());
+        let (sks, epoch_info) = create_signers(11);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // 9/11 enough for 80% threshold
         let votes = create_notar_votes(Slot::new(1), &hash, &sks[..9], 0);
-        let cert = FastFinalCert::try_new(&votes, &info).unwrap();
-        assert!(cert.check_threshold(&epoch));
+        let res = FastFinalCert::try_new(&votes, &epoch_info);
+        assert!(res.is_ok());
 
         // 8/11 NOT enough for 80% threshold
         let votes = create_notar_votes(Slot::new(1), &hash, &sks[..8], 0);
-        let cert = FastFinalCert::try_new(&votes, &info).unwrap();
-        assert!(!cert.check_threshold(&epoch));
+        let res = FastFinalCert::try_new(&votes, &epoch_info);
+        assert_eq!(res.err(), Some(CertError::InsufficientStake));
     }
 
     #[test]
     fn notar_sig_validity() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // valid sig
         let vote1 = NotarVote::new(Slot::new(1), hash.clone(), &sks[0], ValidatorIndex::new(0));
         let vote2 = NotarVote::new(Slot::new(1), hash.clone(), &sks[1], ValidatorIndex::new(1));
-        let cert = NotarCert::try_new(&[vote1, vote2], &info).unwrap();
-        assert!(cert.check_sig(&info));
+        let cert = NotarCert::try_new(&[vote1, vote2], &epoch_info).unwrap();
+        assert!(cert.check_sig(epoch_info.validators()));
 
         // invalid sig (wrong key for validator 0)
         let vote1 = NotarVote::new(Slot::new(1), hash.clone(), &sks[1], ValidatorIndex::new(0));
         let vote2 = NotarVote::new(Slot::new(1), hash, &sks[1], ValidatorIndex::new(1));
-        let cert = NotarCert::try_new(&[vote1, vote2], &info).unwrap();
-        assert!(!cert.check_sig(&info));
+        let cert = NotarCert::try_new(&[vote1, vote2], &epoch_info).unwrap();
+        assert!(!cert.check_sig(epoch_info.validators()));
     }
 
     #[test]
     fn notar_fallback_sig_validity() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // valid sig
         let nv = NotarVote::new(Slot::new(1), hash.clone(), &sks[0], ValidatorIndex::new(0));
         let nfv =
             NotarFallbackVote::new(Slot::new(1), hash.clone(), &sks[1], ValidatorIndex::new(1));
-        let cert = NotarFallbackCert::try_new(&[nv], &[nfv], &info).unwrap();
-        assert!(cert.check_sig(&info));
+        let cert = NotarFallbackCert::try_new(&[nv], &[nfv], &epoch_info).unwrap();
+        assert!(cert.check_sig(epoch_info.validators()));
 
         // invalid sig (wrong key for validator 0)
         let nv = NotarVote::new(Slot::new(1), hash.clone(), &sks[1], ValidatorIndex::new(0));
         let nfv = NotarFallbackVote::new(Slot::new(1), hash, &sks[1], ValidatorIndex::new(1));
-        let cert = NotarFallbackCert::try_new(&[nv], &[nfv], &info).unwrap();
-        assert!(!cert.check_sig(&info));
+        let cert = NotarFallbackCert::try_new(&[nv], &[nfv], &epoch_info).unwrap();
+        assert!(!cert.check_sig(epoch_info.validators()));
     }
 
     #[test]
     fn skip_sig_validity() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
 
         // valid sig
         let vote1 = SkipVote::new(Slot::new(1), &sks[0], ValidatorIndex::new(0));
         let vote2 = SkipVote::new(Slot::new(1), &sks[1], ValidatorIndex::new(1));
-        let cert = SkipCert::try_new(&[vote1, vote2], &[], &info).unwrap();
-        assert!(cert.check_sig(&info));
+        let cert = SkipCert::try_new(&[vote1, vote2], &[], &epoch_info).unwrap();
+        assert!(cert.check_sig(epoch_info.validators()));
 
         // invalid sig (wrong key for validator 0)
         let vote1 = SkipVote::new(Slot::new(1), &sks[1], ValidatorIndex::new(0));
         let vote2 = SkipVote::new(Slot::new(1), &sks[1], ValidatorIndex::new(1));
-        let cert = SkipCert::try_new(&[vote1, vote2], &[], &info).unwrap();
-        assert!(!cert.check_sig(&info));
+        let cert = SkipCert::try_new(&[vote1, vote2], &[], &epoch_info).unwrap();
+        assert!(!cert.check_sig(epoch_info.validators()));
     }
 
     #[test]
     fn final_sig_validity() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
 
         // valid sig
         let vote1 = FinalVote::new(Slot::new(1), &sks[0], ValidatorIndex::new(0));
         let vote2 = FinalVote::new(Slot::new(1), &sks[1], ValidatorIndex::new(1));
-        let cert = FinalCert::try_new(&[vote1, vote2], &info).unwrap();
-        assert!(cert.check_sig(&info));
+        let cert = FinalCert::try_new(&[vote1, vote2], &epoch_info).unwrap();
+        assert!(cert.check_sig(epoch_info.validators()));
 
         // invalid sig (wrong key for validator 0)
         let vote1 = FinalVote::new(Slot::new(1), &sks[1], ValidatorIndex::new(0));
         let vote2 = FinalVote::new(Slot::new(1), &sks[1], ValidatorIndex::new(1));
-        let cert = FinalCert::try_new(&[vote1, vote2], &info).unwrap();
-        assert!(!cert.check_sig(&info));
+        let cert = FinalCert::try_new(&[vote1, vote2], &epoch_info).unwrap();
+        assert!(!cert.check_sig(epoch_info.validators()));
     }
 
     #[test]
     fn fast_final_sig_validity() {
-        let (sks, info) = create_signers(2);
+        let (sks, epoch_info) = create_signers(2);
         let hash: BlockHash = Hash::random_for_test().into();
 
         // valid sig
         let vote1 = NotarVote::new(Slot::new(1), hash.clone(), &sks[0], ValidatorIndex::new(0));
         let vote2 = NotarVote::new(Slot::new(1), hash.clone(), &sks[1], ValidatorIndex::new(1));
-        let cert = FastFinalCert::try_new(&[vote1, vote2], &info).unwrap();
-        assert!(cert.check_sig(&info));
+        let cert = FastFinalCert::try_new(&[vote1, vote2], &epoch_info).unwrap();
+        assert!(cert.check_sig(epoch_info.validators()));
 
         // invalid sig (wrong key for validator 0)
         let vote1 = NotarVote::new(Slot::new(1), hash.clone(), &sks[1], ValidatorIndex::new(0));
         let vote2 = NotarVote::new(Slot::new(1), hash, &sks[1], ValidatorIndex::new(1));
-        let cert = FastFinalCert::try_new(&[vote1, vote2], &info).unwrap();
-        assert!(!cert.check_sig(&info));
+        let cert = FastFinalCert::try_new(&[vote1, vote2], &epoch_info).unwrap();
+        assert!(!cert.check_sig(epoch_info.validators()));
     }
 }
