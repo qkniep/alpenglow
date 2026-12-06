@@ -56,7 +56,8 @@ enum Decision {
 
 /// Information about newly finalized slots.
 ///
-/// Each slot is reported in at most one event.
+/// Each slot is reported in at most one event (the first time it is decided).
+/// Due to liveness of the protocol, each slot is also eventually reported.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FinalizationEvent {
     /// Directly finalized block, if any.
