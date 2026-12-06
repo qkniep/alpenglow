@@ -24,7 +24,6 @@ pub enum CertError {
     BlockHashMismatch,
     #[error("votes do not meet the stake threshold")]
     InsufficientStake,
-    /// A vote's signer is not a validator in the given epoch.
     #[error("signer of a vote is not a validator in the given epoch")]
     UnknownSigner,
     /// More than one of the votes has the same signer.
