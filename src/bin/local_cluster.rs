@@ -42,7 +42,9 @@ async fn main() -> Result<()> {
         for token in &cancel_tokens {
             token.cancel();
         }
-        futures::future::join_all(node_tasks).await;
+        for task in node_tasks {
+            let _ = task.await;
+        }
     }
 
     fastrace::flush();

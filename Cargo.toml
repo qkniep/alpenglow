@@ -26,7 +26,6 @@ ed25519-zebra = "5"
 either = "1"
 fastrace = "0.7"
 fastrace-opentelemetry = { version = "0.18", optional = true }
-futures = "0.3"
 hex-literal = "1"
 hotpath = "0.33"
 libc = "0.2"
