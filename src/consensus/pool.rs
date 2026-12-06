@@ -213,8 +213,12 @@ impl PoolImpl {
                     slot
                 );
                 if matches!(cert, Cert::Notar(_)) {
-                    let finalization_event = self.finality_tracker.mark_notarized(block_id.clone());
-                    self.handle_finalization(finalization_event).await;
+                    self.assert_notar_matches_fast_final(slot);
+                    // completes slow finalization if the final cert came first
+                    if let Some(block) = self.slow_finalized_block(slot) {
+                        let finalization_event = self.finality_tracker.mark_finalized(block);
+                        self.handle_finalization(finalization_event).await;
+                    }
                 }
 
                 // potentially notify child waiting for safe-to-notar
@@ -244,14 +248,18 @@ impl PoolImpl {
             }
             Cert::FastFinal(ff_cert) => {
                 info!("fast finalized slot {slot}");
+                self.assert_notar_matches_fast_final(slot);
                 let hash = ff_cert.block_hash().clone();
-                let finalization_event = self.finality_tracker.mark_fast_finalized((slot, hash));
+                let finalization_event = self.finality_tracker.mark_finalized((slot, hash));
                 self.handle_finalization(finalization_event).await;
             }
             Cert::Final(_) => {
                 info!("slow finalized slot {slot}");
-                let finalization_event = self.finality_tracker.mark_finalized(slot);
-                self.handle_finalization(finalization_event).await;
+                // slow finalization also needs the notar cert, which may come later
+                if let Some(block) = self.slow_finalized_block(slot) {
+                    let finalization_event = self.finality_tracker.mark_finalized(block);
+                    self.handle_finalization(finalization_event).await;
+                }
             }
         }
 
@@ -383,6 +391,17 @@ impl PoolImpl {
             .and_then(|state| state.certificates.notar.as_ref().map(NotarCert::block_hash))
     }
 
+    /// Returns the block that is slow-finalized in the given slot, if any.
+    ///
+    /// Slow finalization needs both the slot's finalization certificate
+    /// and its notarization certificate, which may arrive in either order.
+    fn slow_finalized_block(&self, slot: Slot) -> Option<BlockId> {
+        let certs = &self.slot_states.get(&slot)?.certificates;
+        certs.finalize.as_ref()?;
+        let notar_cert = certs.notar.as_ref()?;
+        Some((slot, notar_cert.block_hash().clone()))
+    }
+
     /// Returns `true` iff the pool contains a (fast) finalization certificate for the slot.
     pub fn has_final_cert(&self, slot: Slot) -> bool {
         self.slot_states.get(&slot).is_some_and(|state| {
@@ -405,9 +424,46 @@ impl PoolImpl {
     }
 
     async fn handle_finalization(&mut self, event: FinalizationEvent) {
+        self.assert_consistent_with_certs(&event);
         let new_parents_ready = self.parent_ready_tracker.handle_finalization(event);
         self.send_parent_ready_events(new_parents_ready).await;
         self.prune();
+    }
+
+    /// Asserts that the notarization and fast-finalization certificates of `slot` agree.
+    ///
+    /// Together with slow finalization, which finalizes the notarized block by
+    /// definition, this ensures a directly finalized block is the slot's notarized block.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a consensus safety violation: the two certificates are for different blocks.
+    fn assert_notar_matches_fast_final(&self, slot: Slot) {
+        let Some(certs) = self.slot_states.get(&slot).map(|state| &state.certificates) else {
+            return;
+        };
+        if let (Some(notar_cert), Some(ff_cert)) = (&certs.notar, &certs.fast_finalize) {
+            assert_eq!(
+                notar_cert.block_hash(),
+                ff_cert.block_hash(),
+                "consensus safety violation"
+            );
+        }
+    }
+
+    /// Asserts that the slots newly decided by `event` agree with our certificates.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a consensus safety violation: a skipped slot that has a finalization certificate.
+    fn assert_consistent_with_certs(&self, event: &FinalizationEvent) {
+        // NOTE: An implicitly finalized block is deliberately not compared against
+        // the slot's notarization certificate. An equivocating leader can get one
+        // block notarized and another one notarized-fallback. As long as the slot
+        // has no finalization certificate, the chain may continue on either of them.
+        for slot in &event.implicitly_skipped {
+            assert!(!self.has_final_cert(*slot), "consensus safety violation");
+        }
     }
 
     async fn send_parent_ready_events(&self, parents: impl IntoIterator<Item = (Slot, BlockId)>) {
@@ -532,6 +588,7 @@ impl Pool for PoolImpl {
         let finalization_event = self
             .finality_tracker
             .add_parent(block_id.clone(), parent_id.clone());
+        self.assert_consistent_with_certs(&finalization_event);
         let new_parents_ready = self
             .parent_ready_tracker
             .handle_finalization(finalization_event);
@@ -659,7 +716,11 @@ mod tests {
     }
 
     fn setup() -> TestContext {
-        let (sks, epoch_info) = generate_validators(11);
+        setup_with_validators(11)
+    }
+
+    fn setup_with_validators(num_validators: u64) -> TestContext {
+        let (sks, epoch_info) = generate_validators(num_validators);
         let epoch_info = wrap_epoch_info(epoch_info);
         let (votor_tx, votor_rx) = mpsc::channel(1024);
         let (repair_tx, _repair_rx) = mpsc::channel(1024);
@@ -860,6 +921,135 @@ mod tests {
         ctx.add_final_votes(slot3, 0..6).await;
         assert!(!ctx.pool.has_final_cert(slot3));
         assert_eq!(ctx.pool.finalized_slot(), slot2);
+    }
+
+    #[tokio::test]
+    async fn redundant_final_cert_keeps_implicit_finalization() {
+        let mut ctx = setup();
+        let b1 = random_block_id(Slot::new(1));
+        let b2 = random_block_id(Slot::new(2));
+
+        // fast-finalize slot 2 (notar + fast-final certs) before its parent is known
+        ctx.add_notar_votes(b2.0, &b2.1, 0..11).await;
+        assert_eq!(ctx.pool.finalized_slot(), b2.0);
+        assert_eq!(ctx.pool.first_unpruned_slot(), Slot::genesis());
+        // the final votes that follow produce a redundant final cert
+        ctx.add_final_votes(b2.0, 0..11).await;
+
+        // learning the parent edge still implicitly finalizes slot 1,
+        // so pruning advances past both slots
+        ctx.pool.add_block(b2.clone(), b1).await;
+        assert_eq!(ctx.pool.first_unpruned_slot(), b2.0);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "consensus safety violation")]
+    async fn skipping_slot_with_final_cert_panics() {
+        let mut ctx = setup();
+        let b2 = random_block_id(Slot::new(2));
+        let b4 = random_block_id(Slot::new(4));
+        ctx.add_final_votes(Slot::new(3), 0..7).await;
+        // finalizing slot 4 with parent in slot 2 implicitly skips slot 3
+        ctx.pool.add_block(b4.clone(), b2).await;
+        ctx.fast_finalize(b4.0, &b4.1).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "consensus safety violation")]
+    async fn fast_finalizing_non_notarized_block_panics() {
+        let mut ctx = setup();
+        let notarized = random_block_id(Slot::new(2));
+        let other = random_block_id(Slot::new(2));
+        ctx.add_notar_votes(notarized.0, &notarized.1, 0..7).await;
+        ctx.fast_finalize(other.0, &other.1).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "consensus safety violation")]
+    async fn notar_cert_for_non_finalized_block_panics() {
+        let mut ctx = setup();
+        let finalized = random_block_id(Slot::new(2));
+        let other = random_block_id(Slot::new(2));
+        ctx.fast_finalize(finalized.0, &finalized.1).await;
+        let cert = ctx.notar_cert(other.0, &other.1, 7);
+        let _ = ctx.add_cert(Cert::Notar(cert)).await;
+    }
+
+    #[tokio::test]
+    async fn implicitly_finalizing_sibling_of_notarized_block() {
+        // 10 validators allow a 60% / 40% split of the notar votes
+        let mut ctx = setup_with_validators(10);
+        let next_window = Slot::windows().nth(1).unwrap();
+        let fork_slot = next_window.prev();
+        // all earlier slots are finalized
+        for slot in (1..fork_slot.inner()).map(Slot::new) {
+            ctx.add_notar_votes(slot, &GENESIS_BLOCK_HASH, 0..10).await;
+        }
+        let parent = (fork_slot.prev(), GENESIS_BLOCK_HASH);
+
+        // the leader of the window's last slot equivocates
+        let notarized = random_block_id(fork_slot);
+        let sibling = random_block_id(fork_slot);
+        ctx.pool.add_block(notarized.clone(), parent.clone()).await;
+        ctx.pool.add_block(sibling.clone(), parent).await;
+        ctx.add_notar_votes(fork_slot, &notarized.1, 0..6).await;
+        ctx.add_notar_votes(fork_slot, &sibling.1, 6..10).await;
+        assert_eq!(ctx.pool.get_notarized_block(fork_slot), Some(&notarized.1));
+        // having voted for the notarized block, we are told to notar-fallback the sibling
+        assert!(ctx.drained_safe_to_notar(fork_slot, &sibling.1));
+        ctx.add_notar_fallback_votes(fork_slot, &sibling.1, 0..6)
+            .await;
+        // both blocks are now valid parents for the next window,
+        // so finalizing either one is no safety violation
+        assert!(ctx.pool.is_parent_ready(next_window, &notarized));
+        assert!(ctx.pool.is_parent_ready(next_window, &sibling));
+
+        // the next leader builds on the sibling and its block is finalized
+        let child = random_block_id(next_window);
+        ctx.pool.add_block(child.clone(), sibling).await;
+        ctx.add_notar_votes(child.0, &child.1, 0..10).await;
+        assert_eq!(ctx.pool.finalized_slot(), next_window);
+        // the sibling is implicitly finalized, so all slots so far are decided
+        assert_eq!(ctx.pool.first_unpruned_slot(), next_window);
+    }
+
+    #[tokio::test]
+    async fn late_notar_cert_for_sibling_of_implicitly_finalized_block() {
+        let mut ctx = setup();
+        let next_window = Slot::windows().nth(1).unwrap();
+        let notarized = random_block_id(next_window.prev());
+        let sibling = random_block_id(next_window.prev());
+        let child = random_block_id(next_window);
+        // finalizing the child implicitly finalizes the sibling
+        ctx.pool.add_block(child.clone(), sibling).await;
+        ctx.fast_finalize(child.0, &child.1).await;
+        // after an equivocation, the other block can still get a notar cert,
+        // see `implicitly_finalizing_sibling_of_notarized_block`
+        let cert = ctx.notar_cert(notarized.0, &notarized.1, 7);
+        assert_eq!(ctx.add_cert(Cert::Notar(cert)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn late_notar_cert_agreeing_with_decision() {
+        let mut ctx = setup();
+        let b2 = random_block_id(Slot::new(2));
+        let b3 = random_block_id(Slot::new(3));
+        let b4 = random_block_id(Slot::new(4));
+        // finalizing slot 4 with parent in slot 2 implicitly skips slot 3,
+        // slot 1 stays undecided so none of these slots are pruned
+        ctx.pool.add_block(b4.clone(), b2.clone()).await;
+        ctx.fast_finalize(b4.0, &b4.1).await;
+        assert_eq!(ctx.pool.first_unpruned_slot(), Slot::genesis());
+
+        // notar certs for the directly and the implicitly finalized block
+        for (slot, hash) in [&b4, &b2] {
+            let cert = ctx.notar_cert(*slot, hash, 7);
+            assert_eq!(ctx.add_cert(Cert::Notar(cert)).await, Ok(()));
+        }
+        // a block can be notarized and still end up skipped
+        let cert = ctx.notar_cert(b3.0, &b3.1, 7);
+        assert_eq!(ctx.add_cert(Cert::Notar(cert)).await, Ok(()));
+        assert_eq!(ctx.pool.finalized_slot(), b4.0);
     }
 
     #[tokio::test]
