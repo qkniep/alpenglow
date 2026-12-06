@@ -1,0 +1,1 @@
+address review: replace tautological threshold asserts in tests, document the vote-filtering invariant that certificate creation relies on; rebase onto main
