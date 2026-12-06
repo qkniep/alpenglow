@@ -9,7 +9,30 @@ queue_rules:
       - -draft
       - -conflict
       - "label = state: queued"
+      - "author != dependabot[bot]"
+
+  # Dependabot PRs get their own queue so that their squash commits carry only
+  # the PR title. Their descriptions run to hundreds of lines of upstream release
+  # notes, and a quoted upstream commit titled "... [skip ci]" makes GitHub skip
+  # the push workflows on `main` (this happened with #659).
+  - name: dependabot
+    merge_method: squash
+    batch_size: 3
+    batch_max_wait_time: 5 min
+    checks_timeout: 30 min
+    commit_message_format:
+      title: pr-title
+      body: empty
+    queue_conditions:
+      - base = main
+      - -draft
+      - -conflict
+      - "label = state: queued"
+      - "author = dependabot[bot]"
 
 merge_protections_settings:
+  # Queues a PR as soon as it carries the label and matches a queue rule. This
+  # only takes effect once Merge Protections is activated for the repository in
+  # the Mergify dashboard; until then a PR needs an explicit `@mergifyio queue`.
   auto_merge_conditions:
     - "label = state: queued"
