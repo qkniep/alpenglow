@@ -1,0 +1,1 @@
+test: don't print the whole cert in a failed assertion (CodeQL cleartext-logging alert)
