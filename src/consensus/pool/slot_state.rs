@@ -1022,8 +1022,8 @@ mod tests {
             for vote in votes {
                 let (certs, _, _) = add(&mut state, vote);
                 for cert in certs {
-                    // peers run the same validation on received certs, which fails
-                    // if the vote that crossed the threshold is missing
+                    // peers run the same validation on received certs,
+                    // which should always succeed on certs created by the pool
                     let validated = ValidatedCert::try_new(cert.clone(), epoch_info.epoch_info());
                     assert_eq!(validated.err(), None);
                     state.add_cert(cert.clone());
