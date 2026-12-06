@@ -161,11 +161,6 @@ impl FinalityTracker {
         self.first_unpruned_slot
     }
 
-    /// Returns `true` iff the given slot was implicitly skipped (and not yet pruned).
-    pub(super) fn is_skipped(&self, slot: Slot) -> bool {
-        self.decided.get(&slot) == Some(&Decision::Skipped)
-    }
-
     /// Records `decision` for `slot`.
     ///
     /// Returns `true` iff the slot was not decided before.

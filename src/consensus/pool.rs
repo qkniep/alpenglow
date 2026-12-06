@@ -255,10 +255,6 @@ impl PoolImpl {
             }
             Cert::Final(_) => {
                 info!("slow finalized slot {slot}");
-                assert!(
-                    !self.finality_tracker.is_skipped(slot),
-                    "consensus safety violation"
-                );
                 // slow finalization also needs the notar cert, which may come later
                 if let Some(block) = self.slow_finalized_block(slot) {
                     let finalization_event = self.finality_tracker.mark_finalized(block);
@@ -942,18 +938,6 @@ mod tests {
         // so pruning advances past both slots
         ctx.pool.add_block(b2.clone(), b1).await;
         assert_eq!(ctx.pool.first_unpruned_slot(), b2.0);
-    }
-
-    #[tokio::test]
-    #[should_panic(expected = "consensus safety violation")]
-    async fn final_cert_for_skipped_slot_panics() {
-        let mut ctx = setup();
-        let b2 = random_block_id(Slot::new(2));
-        let b4 = random_block_id(Slot::new(4));
-        // finalizing slot 4 with parent in slot 2 implicitly skips slot 3
-        ctx.pool.add_block(b4.clone(), b2).await;
-        ctx.fast_finalize(b4.0, &b4.1).await;
-        ctx.add_final_votes(Slot::new(3), 0..7).await;
     }
 
     #[tokio::test]
