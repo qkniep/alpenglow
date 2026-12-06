@@ -161,14 +161,6 @@ impl FinalityTracker {
         self.first_unpruned_slot
     }
 
-    /// Returns the hash of the block finalized in the given slot, if any (and not yet pruned).
-    pub(super) fn finalized_hash(&self, slot: Slot) -> Option<&BlockHash> {
-        match self.decided.get(&slot)? {
-            Decision::Finalized(hash) => Some(hash),
-            Decision::Skipped => None,
-        }
-    }
-
     /// Returns `true` iff the given slot was implicitly skipped (and not yet pruned).
     pub(super) fn is_skipped(&self, slot: Slot) -> bool {
         self.decided.get(&slot) == Some(&Decision::Skipped)
