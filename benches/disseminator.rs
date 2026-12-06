@@ -23,6 +23,7 @@ fn main() {
 
 #[divan::bench]
 fn turbine_tree(bencher: divan::Bencher) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
     bencher
         .counter(ItemsCount::new(1_usize))
         .with_inputs(|| {
@@ -64,6 +65,8 @@ fn turbine_tree(bencher: divan::Bencher) {
             (shred, turbine1, turbine2)
         })
         .bench_values(|(shred, turbine1, _turbine2)| {
-            futures::executor::block_on(turbine1.send_shred_to_root(shred.as_shred())).unwrap()
+            runtime
+                .block_on(turbine1.send_shred_to_root(shred.as_shred()))
+                .unwrap()
         });
 }

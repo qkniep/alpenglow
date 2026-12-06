@@ -77,8 +77,13 @@ impl<S, R> UdpNetwork<S, R> {
     #[must_use]
     pub fn new(port: u16) -> Self {
         let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
-        let socket = futures::executor::block_on(UdpSocket::bind(addr))
+        let socket = std::net::UdpSocket::bind(addr)
             .expect("binding UDP socket should succeed; is the port already in use?");
+        socket
+            .set_nonblocking(true)
+            .expect("setting a bound socket to non-blocking should succeed");
+        let socket = UdpSocket::from_std(socket)
+            .expect("registering the socket with the tokio runtime should succeed");
         let sock_ref = SockRef::from(&socket);
 
         // `port` might be 0 above, which has the OS assign a free one
