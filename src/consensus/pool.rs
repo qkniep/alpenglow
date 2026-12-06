@@ -329,19 +329,19 @@ impl PoolImpl {
         let mut votes = Vec::new();
         let own_id = self.epoch_info.own_id();
         for (_, slot_state) in self.slot_states.range(slots) {
-            if let Some(vote) = &slot_state.votes.finalize()[own_id.as_usize()] {
+            if let Some(vote) = slot_state.votes.final_of(own_id) {
                 votes.push(Vote::Final(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.notar()[own_id.as_usize()] {
+            if let Some(vote) = slot_state.votes.notar_of(own_id) {
                 votes.push(Vote::Notar(vote.clone()));
             }
-            for vote in slot_state.votes.notar_fallback()[own_id.as_usize()].values() {
+            for vote in slot_state.votes.notar_fallback_of(own_id).values() {
                 votes.push(Vote::NotarFallback(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.skip()[own_id.as_usize()] {
+            if let Some(vote) = slot_state.votes.skip_of(own_id) {
                 votes.push(Vote::Skip(vote.clone()));
             }
-            if let Some(vote) = &slot_state.votes.skip_fallback()[own_id.as_usize()] {
+            if let Some(vote) = slot_state.votes.skip_fallback_of(own_id) {
                 votes.push(Vote::SkipFallback(vote.clone()));
             }
         }

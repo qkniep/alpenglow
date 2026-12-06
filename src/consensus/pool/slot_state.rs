@@ -252,7 +252,7 @@ impl SlotState {
                 .epoch_info
                 .epoch_info()
                 .is_weak_quorum(self.votes.stakes().notar_or_skip - self.votes.stakes().top_notar)
-            && self.votes.notar()[self.epoch_info.own_id().as_usize()].is_some()
+            && self.votes.notar_of(self.epoch_info.own_id()).is_some()
         {
             votor_events.push(PoolEvent::SafeToSkip(slot));
             self.sent_safe_to_skip = true;
@@ -361,7 +361,7 @@ impl SlotState {
                 .epoch_info
                 .epoch_info()
                 .is_weak_quorum(self.votes.stakes().notar_or_skip - self.votes.stakes().top_notar)
-            && self.votes.notar()[self.epoch_info.own_id().as_usize()].is_some()
+            && self.votes.notar_of(self.epoch_info.own_id()).is_some()
         {
             votor_events.push(PoolEvent::SafeToSkip(slot));
             self.sent_safe_to_skip = true;
@@ -397,39 +397,40 @@ impl SlotState {
     pub(super) fn check_slashable_offence(&self, vote: &Vote) -> Option<SlashableOffence> {
         let slot = vote.slot();
         let voter = vote.signer();
-        let v = voter.as_usize();
         match vote {
             Vote::Notar(notar_vote) => {
-                if self.votes.skip()[v].is_some() {
+                if self.votes.skip_of(voter).is_some() {
                     return Some(SlashableOffence::SkipAndNotarize(voter, slot));
                 }
-                if let Some(existing) = &self.votes.notar()[v]
+                if let Some(existing) = self.votes.notar_of(voter)
                     && notar_vote.block_hash() != existing.block_hash()
                 {
                     return Some(SlashableOffence::NotarDifferentHash(voter, slot));
                 }
             }
             Vote::NotarFallback(_) => {
-                if self.votes.finalize()[v].is_some() {
+                if self.votes.final_of(voter).is_some() {
                     return Some(SlashableOffence::NotarFallbackAndFinalize(voter, slot));
                 }
             }
             Vote::Skip(_) => {
-                if self.votes.finalize()[v].is_some() {
+                if self.votes.final_of(voter).is_some() {
                     return Some(SlashableOffence::SkipAndFinalize(voter, slot));
-                } else if self.votes.notar()[v].is_some() {
+                } else if self.votes.notar_of(voter).is_some() {
                     return Some(SlashableOffence::SkipAndNotarize(voter, slot));
                 }
             }
             Vote::SkipFallback(_) => {
-                if self.votes.finalize()[v].is_some() {
+                if self.votes.final_of(voter).is_some() {
                     return Some(SlashableOffence::SkipAndFinalize(voter, slot));
                 }
             }
             Vote::Final(_) => {
-                if self.votes.skip()[v].is_some() || self.votes.skip_fallback()[v].is_some() {
+                if self.votes.skip_of(voter).is_some()
+                    || self.votes.skip_fallback_of(voter).is_some()
+                {
                     return Some(SlashableOffence::SkipAndFinalize(voter, slot));
-                } else if !self.votes.notar_fallback()[v].is_empty() {
+                } else if !self.votes.notar_fallback_of(voter).is_empty() {
                     return Some(SlashableOffence::NotarFallbackAndFinalize(voter, slot));
                 }
             }
@@ -449,22 +450,31 @@ impl SlotState {
     /// However, it is benign misbehavior (not-slashable),
     /// because it never leads to the creation of additional certificates.
     pub(super) fn should_ignore_vote(&self, vote: &Vote) -> Option<IgnoreReason> {
-        let v = vote.signer().as_usize();
+        let v = vote.signer();
         match vote {
             Vote::Notar(n_vote) => {
-                if self.votes.notar()[v].is_some() {
+                if self.votes.notar_of(v).is_some() {
                     Some(IgnoreReason::Duplicate)
-                } else if self.votes.notar_fallback()[v].contains_key(n_vote.block_hash()) {
+                } else if self
+                    .votes
+                    .notar_fallback_of(v)
+                    .contains_key(n_vote.block_hash())
+                {
                     Some(IgnoreReason::NotarNotarFallback)
                 } else {
                     None
                 }
             }
             Vote::NotarFallback(nf_vote) => {
-                if self.votes.notar_fallback()[v].contains_key(nf_vote.block_hash()) {
+                if self
+                    .votes
+                    .notar_fallback_of(v)
+                    .contains_key(nf_vote.block_hash())
+                {
                     Some(IgnoreReason::Duplicate)
-                } else if self.votes.notar()[v]
-                    .as_ref()
+                } else if self
+                    .votes
+                    .notar_of(v)
                     .is_some_and(|existing| existing.block_hash() == nf_vote.block_hash())
                 {
                     Some(IgnoreReason::NotarNotarFallback)
@@ -473,24 +483,26 @@ impl SlotState {
                 }
             }
             Vote::Skip(_) => {
-                if self.votes.skip()[v].is_some() {
+                if self.votes.skip_of(v).is_some() {
                     Some(IgnoreReason::Duplicate)
-                } else if self.votes.skip_fallback()[v].is_some() {
+                } else if self.votes.skip_fallback_of(v).is_some() {
                     Some(IgnoreReason::SkipSkipFallback)
                 } else {
                     None
                 }
             }
             Vote::SkipFallback(_) => {
-                if self.votes.skip_fallback()[v].is_some() {
+                if self.votes.skip_fallback_of(v).is_some() {
                     Some(IgnoreReason::Duplicate)
-                } else if self.votes.skip()[v].is_some() {
+                } else if self.votes.skip_of(v).is_some() {
                     Some(IgnoreReason::SkipSkipFallback)
                 } else {
                     None
                 }
             }
-            Vote::Final(_) => self.votes.finalize()[v]
+            Vote::Final(_) => self
+                .votes
+                .final_of(v)
                 .is_some()
                 .then_some(IgnoreReason::Duplicate),
         }
@@ -531,8 +543,8 @@ impl SlotState {
 
         // check own vote
         let own_id = self.epoch_info.own_id();
-        let skip = &self.votes.skip()[own_id.as_usize()];
-        let notar = &self.votes.notar()[own_id.as_usize()];
+        let skip = self.votes.skip_of(own_id);
+        let notar = self.votes.notar_of(own_id);
 
         match (skip, notar) {
             (Some(_), _) => {
@@ -627,10 +639,11 @@ mod tests {
         let (slot, hash) = random_block_id(Slot::new(1));
         let mut state = SlotState::new(slot, epoch_info);
         for (i, sk) in sks.iter().enumerate() {
-            let notar_vote = Vote::new_notar(slot, hash.clone(), sk, ValidatorIndex::new(i as u64));
-            assert!(state.votes.notar()[i].is_none());
+            let v = ValidatorIndex::new(i as u64);
+            let notar_vote = Vote::new_notar(slot, hash.clone(), sk, v);
+            assert!(state.votes.notar_of(v).is_none());
             add(&mut state, notar_vote);
-            assert!(state.votes.notar()[i].is_some());
+            assert!(state.votes.notar_of(v).is_some());
             assert_eq!(
                 state.votes.stakes().notar.get(&hash),
                 Some(&Stake::new(i as u64 + 1))

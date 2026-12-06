@@ -11,10 +11,10 @@
 use std::collections::BTreeMap;
 
 use super::sorted_vec::SortedVecMap;
-use crate::Stake;
 use crate::consensus::vote::SignedVote;
 use crate::consensus::{FinalVote, NotarFallbackVote, NotarVote, SkipFallbackVote, SkipVote};
 use crate::crypto::merkle::BlockHash;
+use crate::{Stake, ValidatorIndex};
 
 /// Votes of all validators for a single slot, along with their stake totals.
 ///
@@ -141,29 +141,32 @@ impl SlotVotes {
         &self.stakes
     }
 
-    /// Returns the notarization votes of all validators (indexed by `ValidatorIndex`).
-    pub(super) fn notar(&self) -> &[Option<NotarVote>] {
-        &self.notar
+    /// Returns the notarization vote of the given validator, if any.
+    pub(super) fn notar_of(&self, validator: ValidatorIndex) -> Option<&NotarVote> {
+        self.notar[validator.as_usize()].as_ref()
     }
 
-    /// Returns the notar-fallback votes of all validators (indexed by `ValidatorIndex`).
-    pub(super) fn notar_fallback(&self) -> &[BTreeMap<BlockHash, NotarFallbackVote>] {
-        &self.notar_fallback
+    /// Returns the notar-fallback votes of the given validator, by block hash.
+    pub(super) fn notar_fallback_of(
+        &self,
+        validator: ValidatorIndex,
+    ) -> &BTreeMap<BlockHash, NotarFallbackVote> {
+        &self.notar_fallback[validator.as_usize()]
     }
 
-    /// Returns the skip votes of all validators (indexed by `ValidatorIndex`).
-    pub(super) fn skip(&self) -> &[Option<SkipVote>] {
-        &self.skip
+    /// Returns the skip vote of the given validator, if any.
+    pub(super) fn skip_of(&self, validator: ValidatorIndex) -> Option<&SkipVote> {
+        self.skip[validator.as_usize()].as_ref()
     }
 
-    /// Returns the skip-fallback votes of all validators (indexed by `ValidatorIndex`).
-    pub(super) fn skip_fallback(&self) -> &[Option<SkipFallbackVote>] {
-        &self.skip_fallback
+    /// Returns the skip-fallback vote of the given validator, if any.
+    pub(super) fn skip_fallback_of(&self, validator: ValidatorIndex) -> Option<&SkipFallbackVote> {
+        self.skip_fallback[validator.as_usize()].as_ref()
     }
 
-    /// Returns the finalization votes of all validators (indexed by `ValidatorIndex`).
-    pub(super) fn finalize(&self) -> &[Option<FinalVote>] {
-        &self.finalize
+    /// Returns the finalization vote of the given validator, if any.
+    pub(super) fn final_of(&self, validator: ValidatorIndex) -> Option<&FinalVote> {
+        self.finalize[validator.as_usize()].as_ref()
     }
 
     // NOTE: `Vec` not `impl Iterator` — cert constructors need a multi-pass slice.
@@ -216,9 +219,9 @@ fn store<V: SignedVote>(votes: &mut [Option<V>], vote: V) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Slot;
     use crate::crypto::Hash;
     use crate::test_utils::generate_validators;
-    use crate::{Slot, ValidatorIndex};
 
     #[test]
     fn stakes_count_stored_votes() {
