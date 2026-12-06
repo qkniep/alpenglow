@@ -62,7 +62,7 @@ fn generate_cert() -> Cert {
             )
         })
         .collect::<Vec<_>>();
-    let notar_cert = NotarCert::try_new(&votes, epoch_info.validators()).unwrap();
+    let notar_cert = NotarCert::try_new(&votes, &epoch_info).unwrap();
     Cert::Notar(notar_cert)
 }
 

@@ -68,12 +68,12 @@ impl ValidatedCert {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ValidatorIndex;
     use crate::consensus::cert::NotarCert;
-    use crate::consensus::vote::NotarVote;
-    use crate::crypto::Hash;
+    use crate::consensus::vote::{NotarVote, VotePayload};
     use crate::crypto::merkle::BlockHash;
+    use crate::crypto::{AggregateSignature, Hash};
     use crate::test_utils::generate_validators;
+    use crate::{Stake, ValidatorIndex};
 
     #[test]
     fn valid_cert() {
@@ -84,7 +84,7 @@ mod tests {
             .map(ValidatorIndex::new)
             .map(|v| NotarVote::new(Slot::new(1), hash.clone(), &sks[v.as_usize()], v))
             .collect();
-        let cert = Cert::Notar(NotarCert::try_new(&votes, epoch_info.validators()).unwrap());
+        let cert = Cert::Notar(NotarCert::try_new(&votes, &epoch_info).unwrap());
         let validated = ValidatedCert::try_new(cert.clone(), &epoch_info).unwrap();
         assert_eq!(validated.into_cert(), cert);
     }
@@ -93,12 +93,18 @@ mod tests {
     fn threshold_not_met() {
         let (sks, epoch_info) = generate_validators(11);
         let hash: BlockHash = Hash::random_for_test().into();
-        // 6/11 does NOT meet the 60% notarization threshold
-        let votes: Vec<NotarVote> = (0..6)
-            .map(ValidatorIndex::new)
-            .map(|v| NotarVote::new(Slot::new(1), hash.clone(), &sks[v.as_usize()], v))
-            .collect();
-        let cert = Cert::Notar(NotarCert::try_new(&votes, epoch_info.validators()).unwrap());
+        let slot = Slot::new(1);
+        // a malicious peer is not bound by `NotarCert::try_new`: it aggregates
+        // 6/11 genuine votes, which does NOT meet the 60% notarization threshold,
+        // and claims a stake that would meet it
+        let payload = VotePayload::Notar(slot, hash.clone());
+        let sigs: Vec<_> = sks[..6].iter().map(|sk| sk.sign(&payload)).collect();
+        let signers = (0..6).map(ValidatorIndex::new);
+        let agg_sig = AggregateSignature::new(&sigs, signers, 11);
+        let cert = NotarCert::new_unchecked(slot, hash, agg_sig, Stake::new(7));
+        let cert = Cert::Notar(cert);
+        // the signature is valid, so only the threshold check can reject the cert
+        assert!(cert.check_sig(epoch_info.validators()));
         assert!(matches!(
             ValidatedCert::try_new(cert, &epoch_info),
             Err(CertValidationError::InsufficientStake)
@@ -121,7 +127,7 @@ mod tests {
                 )
             })
             .collect();
-        let cert = Cert::Notar(NotarCert::try_new(&votes, epoch_info.validators()).unwrap());
+        let cert = Cert::Notar(NotarCert::try_new(&votes, &epoch_info).unwrap());
         assert!(matches!(
             ValidatedCert::try_new(cert, &epoch_info),
             Err(CertValidationError::InvalidSignature)
