@@ -616,8 +616,6 @@ mod tests {
         }
     }
 
-    /// An `InvalidBlock` handled *after* we already voted notar for the slot must
-    /// still taint the window, so the notar cert that follows produces no final vote.
     #[tokio::test]
     async fn late_invalid_block_suppresses_final_vote() {
         let (mut votor, ctx) = build_votor().await;
