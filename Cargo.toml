@@ -47,7 +47,6 @@ sha2 = "0.11"
 smallvec = "1"
 socket2 = "0.6"
 thiserror = "2"
-time = { version = "0.3", features = ["serde"], optional = true }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 toml = { version = "1", optional = true }
@@ -66,7 +65,7 @@ toml = "1"
 [features]
 # CLI binaries (everything under `src/bin/`),
 # gated to keep the library build lean; build them with `--features cli`.
-cli = ["dep:clap", "dep:time", "dep:toml"]
+cli = ["dep:clap", "dep:toml"]
 
 # Activates the `#[hotpath::measure]` profiling instrumentation, which otherwise
 # compiles to no-ops. `hotpath-alloc` additionally tracks allocations per scope.
