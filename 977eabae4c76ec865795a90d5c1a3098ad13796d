@@ -1,0 +1,1 @@
+rebase onto main: resolve Cargo.lock conflict with #680-#684 (lockfile regenerated; futures-io now also drops out); refresh crate counts in the message
