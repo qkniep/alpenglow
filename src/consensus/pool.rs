@@ -925,9 +925,6 @@ mod tests {
         assert_eq!(ctx.pool.finalized_slot(), slot2);
     }
 
-    /// A redundant final cert for a fast-finalized slot must not undo its
-    /// finalization: a parent edge learned afterwards still implicitly
-    /// finalizes the ancestor, letting pruning advance past both.
     #[tokio::test]
     async fn redundant_final_cert_keeps_implicit_finalization() {
         let mut ctx = setup();
@@ -941,13 +938,12 @@ mod tests {
         // the final votes that follow produce a redundant final cert
         ctx.add_final_votes(b2.0, 0..11).await;
 
-        // learning the parent edge implicitly finalizes slot 1
+        // learning the parent edge still implicitly finalizes slot 1,
+        // so pruning advances past both slots
         ctx.pool.add_block(b2.clone(), b1).await;
         assert_eq!(ctx.pool.first_unpruned_slot(), b2.0);
     }
 
-    /// A final cert for a slot that a later finalization implicitly skipped
-    /// is a consensus safety violation.
     #[tokio::test]
     #[should_panic(expected = "consensus safety violation")]
     async fn final_cert_for_skipped_slot_panics() {
@@ -960,7 +956,6 @@ mod tests {
         ctx.add_final_votes(Slot::new(3), 0..7).await;
     }
 
-    /// Implicitly skipping a slot that has a final cert is a consensus safety violation.
     #[tokio::test]
     #[should_panic(expected = "consensus safety violation")]
     async fn skipping_slot_with_final_cert_panics() {
@@ -973,8 +968,6 @@ mod tests {
         ctx.fast_finalize(b4.0, &b4.1).await;
     }
 
-    /// Fast-finalizing a block other than the slot's notarized one is a
-    /// consensus safety violation.
     #[tokio::test]
     #[should_panic(expected = "consensus safety violation")]
     async fn fast_finalizing_non_notarized_block_panics() {
@@ -985,8 +978,6 @@ mod tests {
         ctx.fast_finalize(other.0, &other.1).await;
     }
 
-    /// A notar cert for a block other than the one already fast-finalized
-    /// in its slot is a consensus safety violation.
     #[tokio::test]
     #[should_panic(expected = "consensus safety violation")]
     async fn notar_cert_for_non_finalized_block_panics() {
@@ -998,9 +989,6 @@ mod tests {
         let _ = ctx.add_cert(Cert::Notar(cert)).await;
     }
 
-    /// An equivocating leader can get one block notarized and its sibling
-    /// notarized-fallback. Both are then valid parents, so finalizing a child of
-    /// the sibling, which implicitly finalizes the sibling, is no safety violation.
     #[tokio::test]
     async fn implicitly_finalizing_sibling_of_notarized_block() {
         // 10 validators allow a 60% / 40% split of the notar votes
@@ -1025,7 +1013,8 @@ mod tests {
         assert!(ctx.drained_safe_to_notar(fork_slot, &sibling.1));
         ctx.add_notar_fallback_votes(fork_slot, &sibling.1, 0..6)
             .await;
-        // both blocks are now valid parents for the next window
+        // both blocks are now valid parents for the next window,
+        // so finalizing either one is no safety violation
         assert!(ctx.pool.is_parent_ready(next_window, &notarized));
         assert!(ctx.pool.is_parent_ready(next_window, &sibling));
 
@@ -1038,8 +1027,6 @@ mod tests {
         assert_eq!(ctx.pool.first_unpruned_slot(), next_window);
     }
 
-    /// Likewise, the notar cert for the notarized block may arrive only after
-    /// its sibling was implicitly finalized.
     #[tokio::test]
     async fn late_notar_cert_for_sibling_of_implicitly_finalized_block() {
         let mut ctx = setup();
@@ -1047,14 +1034,15 @@ mod tests {
         let notarized = random_block_id(next_window.prev());
         let sibling = random_block_id(next_window.prev());
         let child = random_block_id(next_window);
+        // finalizing the child implicitly finalizes the sibling
         ctx.pool.add_block(child.clone(), sibling).await;
         ctx.fast_finalize(child.0, &child.1).await;
+        // after an equivocation, the other block can still get a notar cert,
+        // see `implicitly_finalizing_sibling_of_notarized_block`
         let cert = ctx.notar_cert(notarized.0, &notarized.1, 7);
         assert_eq!(ctx.add_cert(Cert::Notar(cert)).await, Ok(()));
     }
 
-    /// A notar cert that arrives after its slot was decided is accepted,
-    /// as long as it does not contradict the decision.
     #[tokio::test]
     async fn late_notar_cert_agreeing_with_decision() {
         let mut ctx = setup();
