@@ -1,0 +1,1 @@
+drop the doc comment on the new test (test fns carry no docs by convention); keep its point in the assertion comment
