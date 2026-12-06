@@ -117,8 +117,8 @@ impl FinalityTracker {
 
     /// Marks the given block as directly finalized.
     ///
-    /// A block is directly finalized by a fast-finalization certificate, or by a
-    /// finalization certificate together with its notarization certificate.
+    /// A block is directly finalized by a fast-finalization certificate,
+    /// or by a finalization certificate together with its notarization certificate.
     /// If the block was newly finalized, handles resulting implicit finalizations.
     ///
     /// Returns a [`FinalizationEvent`] that contains information about newly finalized slots.
