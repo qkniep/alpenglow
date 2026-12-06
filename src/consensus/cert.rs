@@ -26,7 +26,6 @@ pub enum CertError {
     InsufficientStake,
     #[error("signer of a vote is not a validator in the given epoch")]
     UnknownSigner,
-    /// More than one of the votes has the same signer.
     #[error("multiple votes from the same signer found during aggregation")]
     DuplicateSigner,
 }
