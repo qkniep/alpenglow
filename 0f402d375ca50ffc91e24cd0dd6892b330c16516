@@ -1,0 +1,1 @@
+replace the PeerId trait and associated type by a concrete Peer struct that carries the source address, return (msg, peer), and drop ban until a network can authenticate peers
