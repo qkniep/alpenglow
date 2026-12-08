@@ -41,7 +41,7 @@ use super::wots::{self, HashValue, KeyId, Seed};
 use crate::{Slot, ValidatorIndex};
 
 /// Number of one-time keys every validator has per slot.
-pub const KEYS_PER_SLOT: usize = 13;
+pub const KEYS_PER_SLOT: usize = 14;
 
 /// The messages of a slot that validators sign with Ax.
 ///
@@ -62,10 +62,14 @@ pub enum AxMessage {
     SkipVote,
     /// The skip-fallback vote.
     SkipFallbackVote,
-    /// The finalization vote.
-    FinalVote,
     /// The skip approval.
     SkipApproval,
+    /// The finalization vote.
+    FinalVote,
+    /// The finalization approval, sent after finalizing a block of the slot.
+    ///
+    /// Consensus does not depend on it, it only serves proofs of finality.
+    FinalApproval,
 }
 
 impl AxMessage {
@@ -78,8 +82,9 @@ impl AxMessage {
             Self::NotarFallbackApproval(_) => 5..9,
             Self::SkipVote => 9..10,
             Self::SkipFallbackVote => 10..11,
-            Self::FinalVote => 11..12,
-            Self::SkipApproval => 12..13,
+            Self::SkipApproval => 11..12,
+            Self::FinalVote => 12..13,
+            Self::FinalApproval => 13..14,
         }
     }
 
@@ -93,7 +98,11 @@ impl AxMessage {
             | Self::NotarFallbackVote(block_hash)
             | Self::NotarApproval(block_hash)
             | Self::NotarFallbackApproval(block_hash) => Some(block_hash),
-            Self::SkipVote | Self::SkipFallbackVote | Self::FinalVote | Self::SkipApproval => None,
+            Self::SkipVote
+            | Self::SkipFallbackVote
+            | Self::SkipApproval
+            | Self::FinalVote
+            | Self::FinalApproval => None,
         }
     }
 }
@@ -103,7 +112,7 @@ const BLOCK_KEYS_PER_SLOT: u8 = 9;
 const _: () = {
     let last_block_message = AxMessage::NotarFallbackApproval([0; 32]);
     assert!(last_block_message.key_indices().end == BLOCK_KEYS_PER_SLOT);
-    assert!(AxMessage::SkipApproval.key_indices().end as usize == KEYS_PER_SLOT);
+    assert!(AxMessage::FinalApproval.key_indices().end as usize == KEYS_PER_SLOT);
 };
 
 /// Identifies one of a validator's one-time keys among all keys of all validators.
@@ -568,7 +577,7 @@ mod tests {
     }
 
     // one message of every kind, those about a block being about the one with the given hash
-    fn all_messages(block_hash: [u8; 32]) -> [AxMessage; 8] {
+    fn all_messages(block_hash: [u8; 32]) -> [AxMessage; 9] {
         [
             AxMessage::NotarVote(block_hash),
             AxMessage::NotarFallbackVote(block_hash),
@@ -576,8 +585,9 @@ mod tests {
             AxMessage::NotarFallbackApproval(block_hash),
             AxMessage::SkipVote,
             AxMessage::SkipFallbackVote,
-            AxMessage::FinalVote,
             AxMessage::SkipApproval,
+            AxMessage::FinalVote,
+            AxMessage::FinalApproval,
         ]
     }
 
