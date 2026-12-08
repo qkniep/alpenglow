@@ -30,8 +30,10 @@
 use sha2::{Digest, Sha256};
 use wincode::{SchemaRead, SchemaWrite};
 
-/// Number of bytes of a hash value, for 192 bits of security.
-pub const HASH_BYTES: usize = 24;
+/// Classical security level in bits.
+pub const SECURITY_BITS: usize = 192;
+/// Number of bytes of a hash value, for the targeted security level.
+pub const HASH_BYTES: usize = SECURITY_BITS / 8;
 /// A hash value: chain element, public key or commitment.
 pub type HashValue = [u8; HASH_BYTES];
 
@@ -40,7 +42,7 @@ pub const CHAIN_LENGTH: usize = 32;
 /// Number of bits of the message digest that select the position in one chain.
 const BITS_PER_CHAIN: usize = CHAIN_LENGTH.ilog2() as usize;
 /// Number of chains, enough to cover 192 bits of the message digest.
-pub const CHAINS: usize = 39;
+pub const CHAINS: usize = SECURITY_BITS.div_ceil(BITS_PER_CHAIN);
 const _: () = assert!(CHAINS * BITS_PER_CHAIN >= 8 * HASH_BYTES);
 const _: () = assert!(CHAINS * BITS_PER_CHAIN <= 256);
 /// Sum of chain positions every valid signature has.
@@ -51,11 +53,27 @@ const _: () = assert!(CHAINS * BITS_PER_CHAIN <= 256);
 /// and signing more expensive, as fewer message digests hit the target
 /// (one in about `2^14`).
 pub const TARGET_SUM: usize = 781;
+const _: () = assert!(TARGET_SUM <= CHAINS * (CHAIN_LENGTH - 1));
 /// Number of bytes of randomness in a signature.
-const RANDOMNESS_BYTES: usize = 16;
+///
+/// The randomness is hashed before the message, and derived from the secret seed.
+/// It has to be unpredictable to whoever chooses the message. Otherwise, they could
+/// search ahead of time for two messages that get the same chain positions, and have
+/// one of them signed. That takes about `2^105` hashes, or about `2^128` hashes for
+/// two messages that give the same SHA-256 state after the first block of the digest.
+/// As it is, either search only pays off if it was made for the randomness the signer
+/// is going to use, which is a guess that is right with probability `2^-104`.
+const RANDOMNESS_BYTES: usize = 13;
+// domain, key and randomness have to leave room for the message in the first block
+const _: () = assert!(1 + KEY_ID_BYTES + RANDOMNESS_BYTES <= BLOCK_BYTES - 32);
+/// Number of bytes of the counter in a signature.
+///
+/// The signer counts up until the message hits the target sum, which takes about `2^14` attempts.
+/// Not getting there with a counter this long has probability `e^-1024`.
+const COUNTER_BYTES: usize = 3;
 
 /// Number of bytes of a serialized [`Signature`].
-pub const SIGNATURE_BYTES: usize = RANDOMNESS_BYTES + CHAINS * HASH_BYTES;
+pub const SIGNATURE_BYTES: usize = RANDOMNESS_BYTES + COUNTER_BYTES + CHAINS * HASH_BYTES;
 const _: () = assert!(SIGNATURE_BYTES == 952);
 
 /// Domain separation for the different uses of the hash function.
@@ -76,7 +94,7 @@ enum Domain {
 }
 
 /// Number of bytes of a [`KeyId`].
-const KEY_ID_BYTES: usize = 16;
+const KEY_ID_BYTES: usize = 17;
 
 /// Identifies a one-time key among all keys of all signers.
 ///
@@ -92,8 +110,10 @@ pub struct Seed(pub [u8; 32]);
 /// A one-time signature of a message.
 #[derive(Clone, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub struct Signature {
-    /// Randomness hashed together with the message.
+    /// Randomness hashed before the message.
     randomness: [u8; RANDOMNESS_BYTES],
+    /// Counter hashed after the message, the one that makes it hit the target sum.
+    counter: [u8; COUNTER_BYTES],
     /// One element per chain, at the position the message digest selects.
     chains: [HashValue; CHAINS],
 }
@@ -201,31 +221,29 @@ fn compress(key: KeyId, ends: &[HashValue; CHAINS]) -> HashValue {
     hash_parts(Domain::PublicKey, key, &[ends.as_flattened()])
 }
 
-/// SHA-256 state after hashing everything but the randomness of a message digest.
+/// SHA-256 state after hashing everything but the counter of a message digest.
 ///
-/// That prefix is `domain || key || public key (truncated) || message`, exactly one block,
-/// so that each attempt at finding randomness that hits the target sum costs a single
-/// compression.
-fn message_prefix(key: KeyId, public_key: &HashValue, message: &[u8; 32]) -> [u32; 8] {
+/// That prefix is `domain || key || randomness || 0 || message`, exactly one block,
+/// so that each attempt at finding a counter that hits the target sum costs a single
+/// compression. The zero bytes fill up the block.
+fn message_prefix(key: KeyId, randomness: &[u8; RANDOMNESS_BYTES], message: &[u8; 32]) -> [u32; 8] {
     let mut block = [0; BLOCK_BYTES];
     block[0] = Domain::Message as u8;
     block[1..1 + KEY_ID_BYTES].copy_from_slice(&key.0);
-    // only part of the public key fits, the key identifier names the key in full
-    let pk_bytes = BLOCK_BYTES - 1 - KEY_ID_BYTES - 32;
-    block[1 + KEY_ID_BYTES..32].copy_from_slice(&public_key[..pk_bytes]);
-    block[32..].copy_from_slice(message);
+    block[1 + KEY_ID_BYTES..][..RANDOMNESS_BYTES].copy_from_slice(randomness);
+    block[BLOCK_BYTES - 32..].copy_from_slice(message);
     let mut state = SHA256_IV;
     sha2::block_api::compress256(&mut state, &[block]);
     state
 }
 
-/// Maps message and randomness to one position per chain.
+/// Maps a message digest, given as its prefix and counter, to one position per chain.
 ///
 /// Returns `None` if the positions do not sum up to [`TARGET_SUM`].
-fn positions(prefix: &[u32; 8], randomness: &[u8; RANDOMNESS_BYTES]) -> Option<[u8; CHAINS]> {
+fn positions(prefix: &[u32; 8], counter: &[u8; COUNTER_BYTES]) -> Option<[u8; CHAINS]> {
     let mut block = [0; BLOCK_BYTES];
-    block[..RANDOMNESS_BYTES].copy_from_slice(randomness);
-    pad(&mut block, RANDOMNESS_BYTES, BLOCK_BYTES + RANDOMNESS_BYTES);
+    block[..COUNTER_BYTES].copy_from_slice(counter);
+    pad(&mut block, COUNTER_BYTES, BLOCK_BYTES + COUNTER_BYTES);
     let state = finish(*prefix, &block);
 
     // consume the digest `BITS_PER_CHAIN` bits at a time
@@ -264,38 +282,43 @@ pub fn public_key(seed: &Seed, key: KeyId) -> HashValue {
 /// Signing two different messages with the same key breaks the security of that key.
 #[must_use]
 pub fn sign(seed: &Seed, key: KeyId, message: &[u8; 32]) -> Signature {
-    let prefix = message_prefix(key, &public_key(seed, key), message);
+    let randomness = secret_randomness(seed, key, message);
+    let prefix = message_prefix(key, &randomness, message);
 
-    // search for randomness that makes the message hit the target sum
-    let base = secret_randomness(seed, key, message);
-    let (randomness, positions) = (0u64..)
+    // search for the counter that makes the message hit the target sum
+    let (counter, positions) = (0u32..1 << (8 * COUNTER_BYTES))
         .find_map(|counter| {
-            let mut randomness = [0; RANDOMNESS_BYTES];
-            randomness[..8].copy_from_slice(&base);
-            randomness[8..].copy_from_slice(&counter.to_le_bytes());
-            positions(&prefix, &randomness).map(|positions| (randomness, positions))
+            let [counter @ .., _] = counter.to_le_bytes();
+            positions(&prefix, &counter).map(|positions| (counter, positions))
         })
-        .expect("some randomness hits the target sum");
+        .expect("some counter hits the target sum");
 
     let mut chains = [[0; HASH_BYTES]; CHAINS];
     for (chain, (element, position)) in chains.iter_mut().zip(positions).enumerate() {
         let start = secret(seed, key, Domain::Chain, chain as u8);
         *element = walk(key, chain, start, 0, usize::from(position));
     }
-    Signature { randomness, chains }
+    Signature {
+        randomness,
+        counter,
+        chains,
+    }
 }
 
-/// Derives the fixed part of the signer's randomness for a message.
-fn secret_randomness(seed: &Seed, key: KeyId, message: &[u8; 32]) -> [u8; 8] {
+/// Derives the signer's randomness for a message.
+///
+/// It only depends on the key and the message, so that signing a message again
+/// cannot reveal the chains at other positions.
+fn secret_randomness(seed: &Seed, key: KeyId, message: &[u8; 32]) -> [u8; RANDOMNESS_BYTES] {
     let mut hasher = Sha256::new();
     hasher.update(seed.0);
     hasher.update([Domain::Secret as u8, Domain::Randomness as u8]);
     hasher.update(key.0);
     hasher.update(message);
     let digest = hasher.finalize();
-    digest[..8]
+    digest[..RANDOMNESS_BYTES]
         .try_into()
-        .expect("digest is longer than 8 bytes")
+        .expect("SHA-256 digest is longer than the randomness")
 }
 
 /// Verifies a signature of the message under the public key with the given identifier.
@@ -306,8 +329,8 @@ pub fn verify(
     message: &[u8; 32],
     signature: &Signature,
 ) -> bool {
-    let prefix = message_prefix(key, public_key, message);
-    let Some(positions) = positions(&prefix, &signature.randomness) else {
+    let prefix = message_prefix(key, &signature.randomness, message);
+    let Some(positions) = positions(&prefix, &signature.counter) else {
         return false;
     };
     let mut ends = [[0; HASH_BYTES]; CHAINS];
@@ -366,6 +389,18 @@ mod tests {
     }
 
     #[test]
+    fn all_of_the_randomness_is_secret() {
+        // a byte that is the same in every signature would be known in advance
+        // to whoever chooses the message
+        let seed = random_seed();
+        let signatures: Vec<_> = (0..8).map(|i| sign(&seed, key(i), &[i; 32])).collect();
+        for byte in 0..RANDOMNESS_BYTES {
+            let first = signatures[0].randomness[byte];
+            assert!(signatures.iter().any(|sig| sig.randomness[byte] != first));
+        }
+    }
+
+    #[test]
     fn rejects_everything_else() {
         let seed = random_seed();
         let pk = public_key(&seed, key(1));
@@ -381,9 +416,16 @@ mod tests {
         assert!(!verify(&other_seed_pk, key(1), &message, &signature));
 
         // any change to the signature
-        let mut tampered = signature.clone();
-        tampered.randomness[0] ^= 1;
-        assert!(!verify(&pk, key(1), &message, &tampered));
+        for byte in 0..RANDOMNESS_BYTES {
+            let mut tampered = signature.clone();
+            tampered.randomness[byte] ^= 1;
+            assert!(!verify(&pk, key(1), &message, &tampered));
+        }
+        for byte in 0..COUNTER_BYTES {
+            let mut tampered = signature.clone();
+            tampered.counter[byte] ^= 1;
+            assert!(!verify(&pk, key(1), &message, &tampered));
+        }
         for chain in 0..CHAINS {
             let mut tampered = signature.clone();
             tampered.chains[chain][0] ^= 1;
@@ -396,12 +438,14 @@ mod tests {
         // walking a revealed chain element forward gives valid elements for higher positions,
         // but any other message hitting the target sum needs a lower position in some chain
         let seed = random_seed();
-        let pk = public_key(&seed, key(1));
         let signature = sign(&seed, key(1), &[7; 32]);
         let other = sign(&seed, key(1), &[8; 32]);
-        let prefix = |m| message_prefix(key(1), &pk, m);
-        let signed = positions(&prefix(&[7; 32]), &signature.randomness).unwrap();
-        let wanted = positions(&prefix(&[8; 32]), &other.randomness).unwrap();
+        let positions_of = |message, signature: &Signature| {
+            let prefix = message_prefix(key(1), &signature.randomness, message);
+            positions(&prefix, &signature.counter).unwrap()
+        };
+        let signed = positions_of(&[7; 32], &signature);
+        let wanted = positions_of(&[8; 32], &other);
         assert_ne!(signed, wanted);
         assert!(signed.iter().zip(wanted).any(|(s, w)| w < *s));
     }
@@ -430,18 +474,18 @@ mod tests {
         assert_eq!(walk(key(1), 5, value, 9, 10), expected[..HASH_BYTES]);
 
         // and so is the message digest the chain positions are taken from
-        let pk = [4; HASH_BYTES];
-        let (message, randomness) = ([7; 32], [9; RANDOMNESS_BYTES]);
+        let (randomness, message, counter) = ([9; RANDOMNESS_BYTES], [7; 32], [1, 2, 3]);
         let mut input = vec![Domain::Message as u8];
         input.extend(key(1).0);
-        input.extend(&pk[..15]);
-        input.extend(message);
         input.extend(randomness);
+        input.push(0);
+        input.extend(message);
+        input.extend(counter);
         let expected = Sha256::digest(&input);
         let mut block = [0; BLOCK_BYTES];
-        block[..RANDOMNESS_BYTES].copy_from_slice(&randomness);
-        pad(&mut block, RANDOMNESS_BYTES, BLOCK_BYTES + RANDOMNESS_BYTES);
-        let state = finish(message_prefix(key(1), &pk, &message), &block);
+        block[..COUNTER_BYTES].copy_from_slice(&counter);
+        pad(&mut block, COUNTER_BYTES, BLOCK_BYTES + COUNTER_BYTES);
+        let state = finish(message_prefix(key(1), &randomness, &message), &block);
         let digest: Vec<u8> = state.iter().flat_map(|word| word.to_be_bytes()).collect();
         assert_eq!(digest, expected.as_slice());
     }
