@@ -12,6 +12,8 @@
 //!   the preimage of a commitment, which takes 24 bytes instead of a full signature.
 //! - Validators hold the one-time public keys of all validators for the epoch,
 //!   see [`AxEpochKeys`], so signatures carry no Merkle path to a long-term public key.
+//! - All keys are bound to their cluster, see [`AxClusterTag`],
+//!   so nothing signed or attacked in one cluster carries over to another.
 //!
 //! Before an epoch, every validator derives its public keys for that epoch, commits to
 //! their root on chain, and sends them to all validators, who check them against the root.
@@ -22,6 +24,7 @@
 //!
 //! Committing to roots on chain and sending public keys over the network are not
 //! implemented. It is up to the caller to pass both from one validator to the others.
+//! So is telling clusters apart, as nothing else here identifies a cluster yet.
 //!
 //! [`AxSigner`] keeps track of used keys in memory only. A validator that restarts
 //! forgets what it signed, and could then sign a second message with a used key.
@@ -37,7 +40,7 @@ use wincode::{SchemaRead, SchemaWrite};
 
 use super::Hash;
 use super::merkle::MerkleTree;
-use super::wots::{self, HashValue, KeyId, Seed};
+use super::wots::{self, HashValue, KEY_ID_BYTES, KeyId, Seed};
 use crate::{Slot, ValidatorIndex};
 
 /// Number of one-time keys every validator has per slot.
@@ -115,20 +118,56 @@ const _: () = {
     assert!(AxMessage::FinalApproval.key_indices().end as usize == KEYS_PER_SLOT);
 };
 
-/// Identifies one of a validator's one-time keys among all keys of all validators.
+/// Number of bytes of an [`AxClusterTag`].
+const CLUSTER_TAG_BYTES: usize = 11;
+// the tag is what validator, slot and key index leave of a key identifier
+const _: () = assert!(CLUSTER_TAG_BYTES + 8 + 8 + 1 == KEY_ID_BYTES);
+
+/// Tells the one-time keys of one cluster apart from those of all other clusters.
 ///
-/// It holds validator, slot and key index in full, so no two keys share an identifier.
-fn key_id(validator: ValidatorIndex, slot: Slot, key_index: u8) -> KeyId {
-    let mut id = [0; 17];
-    id[..8].copy_from_slice(&validator.inner().to_le_bytes());
-    id[8..16].copy_from_slice(&slot.inner().to_le_bytes());
-    id[16] = key_index;
+/// It is part of the identifier of every key, and thereby of everything that is hashed.
+/// A validator with the same seed in two clusters thus has unrelated keys in the two,
+/// and signing in both never makes one key sign two messages.
+/// Nor does work spent attacking the keys of one cluster carry over to another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AxClusterTag([u8; CLUSTER_TAG_BYTES]);
+
+impl AxClusterTag {
+    /// Creates the tag of the cluster with the given identifier.
+    ///
+    /// The tag is the first 11 bytes of the identifier. So the identifier has to be
+    /// a hash, such as that of the cluster's genesis block, for clusters to differ there.
+    #[must_use]
+    pub const fn new(cluster_id: &[u8; 32]) -> Self {
+        let tag = cluster_id.first_chunk();
+        Self(*tag.expect("identifier is longer than the tag"))
+    }
+}
+
+/// Identifies one of a validator's one-time keys among all keys of all validators
+/// of all clusters.
+///
+/// It holds validator, slot and key index in full, so no two keys of a cluster share
+/// an identifier.
+fn key_id(cluster: AxClusterTag, validator: ValidatorIndex, slot: Slot, key_index: u8) -> KeyId {
+    let mut id = [0; KEY_ID_BYTES];
+    let (tag, rest) = id.split_at_mut(CLUSTER_TAG_BYTES);
+    tag.copy_from_slice(&cluster.0);
+    rest[..8].copy_from_slice(&validator.inner().to_le_bytes());
+    rest[8..16].copy_from_slice(&slot.inner().to_le_bytes());
+    rest[16] = key_index;
     KeyId(id)
 }
 
 /// Derives the public key of one of a validator's one-time keys.
-fn public_key(seed: &Seed, validator: ValidatorIndex, slot: Slot, key_index: u8) -> HashValue {
-    let key = key_id(validator, slot, key_index);
+fn public_key(
+    seed: &Seed,
+    cluster: AxClusterTag,
+    validator: ValidatorIndex,
+    slot: Slot,
+    key_index: u8,
+) -> HashValue {
+    let key = key_id(cluster, validator, slot, key_index);
     if key_index < BLOCK_KEYS_PER_SLOT {
         wots::public_key(seed, key)
     } else {
@@ -242,7 +281,7 @@ impl AxSignature {
         let public_key = keys
             .public_key(signer, slot, self.key_index)
             .ok_or(AxSignatureError::UnknownPublicKeys)?;
-        let key = key_id(signer, slot, self.key_index);
+        let key = key_id(keys.roots.cluster, signer, slot, self.key_index);
         let valid = match (&self.body, message.block_hash()) {
             (AxSignatureBody::Block(signature), Some(block_hash)) => {
                 wots::verify(&public_key, key, block_hash, signature)
@@ -271,11 +310,19 @@ pub struct EpochPublicKeys {
 impl EpochPublicKeys {
     /// Derives the public keys of a validator from its secret seed,
     /// for the epoch of `num_slots` slots starting at `first_slot`.
-    fn generate(seed: &Seed, validator: ValidatorIndex, first_slot: Slot, num_slots: u64) -> Self {
+    fn generate(
+        seed: &Seed,
+        cluster: AxClusterTag,
+        validator: ValidatorIndex,
+        first_slot: Slot,
+        num_slots: u64,
+    ) -> Self {
         assert!(num_slots > 0);
         let slot_keys = |offset: u64| {
             let slot = Slot::new(first_slot.inner() + offset);
-            std::array::from_fn(|key_index| public_key(seed, validator, slot, key_index as u8))
+            std::array::from_fn(|key_index| {
+                public_key(seed, cluster, validator, slot, key_index as u8)
+            })
         };
         let threads = std::thread::available_parallelism().map_or(1, usize::from) as u64;
         let per_thread = num_slots.div_ceil(threads).max(1);
@@ -319,6 +366,8 @@ impl EpochPublicKeys {
 /// so it is the same for all validators, like the validator set of the epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AxEpochRoots {
+    /// The cluster the epoch is of.
+    cluster: AxClusterTag,
     /// First slot of the epoch.
     first_slot: Slot,
     /// Number of slots of the epoch.
@@ -328,12 +377,19 @@ pub struct AxEpochRoots {
 }
 
 impl AxEpochRoots {
-    /// Creates the roots for the epoch of `num_slots` slots starting at `first_slot`.
+    /// Creates the roots for the epoch of `num_slots` slots starting at `first_slot`
+    /// in the given cluster.
     ///
     /// `roots` holds the root of each validator's public keys, in order of validator index.
     #[must_use]
-    pub const fn new(first_slot: Slot, num_slots: u64, roots: Vec<Hash>) -> Self {
+    pub const fn new(
+        cluster: AxClusterTag,
+        first_slot: Slot,
+        num_slots: u64,
+        roots: Vec<Hash>,
+    ) -> Self {
         Self {
+            cluster,
             first_slot,
             num_slots,
             roots,
@@ -445,6 +501,8 @@ impl std::fmt::Debug for AxEpochKeys {
 pub struct AxSigner {
     /// Secret all one-time keys are derived from.
     seed: Seed,
+    /// The cluster this signs in.
+    cluster: AxClusterTag,
     /// The validator this signs for.
     validator: ValidatorIndex,
     state: Mutex<SignerState>,
@@ -468,11 +526,13 @@ struct SignerState {
 pub const USED_KEYS_RETENTION_SLOTS: u64 = 4096;
 
 impl AxSigner {
-    /// Creates a signer for the validator, deriving all its keys from `seed`.
+    /// Creates a signer for the validator in the given cluster,
+    /// deriving all its keys from `seed`.
     #[must_use]
-    pub fn new(seed: [u8; 32], validator: ValidatorIndex) -> Self {
+    pub fn new(seed: [u8; 32], cluster: AxClusterTag, validator: ValidatorIndex) -> Self {
         Self {
             seed: Seed(seed),
+            cluster,
             validator,
             state: Mutex::new(SignerState::default()),
         }
@@ -482,7 +542,7 @@ impl AxSigner {
     ///
     /// Others need them to verify what this signer signs for the slots of that epoch.
     ///
-    /// This is expensive, about 0.4 ms per slot on a single core.
+    /// This is expensive, about 0.3 ms per slot on a single core.
     /// The work is spread over all available cores.
     ///
     /// # Panics
@@ -490,7 +550,13 @@ impl AxSigner {
     /// Panics if `num_slots` is zero.
     #[must_use]
     pub fn epoch_public_keys(&self, first_slot: Slot, num_slots: u64) -> EpochPublicKeys {
-        EpochPublicKeys::generate(&self.seed, self.validator, first_slot, num_slots)
+        let Self {
+            seed,
+            cluster,
+            validator,
+            ..
+        } = self;
+        EpochPublicKeys::generate(seed, *cluster, *validator, first_slot, num_slots)
     }
 
     /// Signs a message for the given slot.
@@ -527,7 +593,7 @@ impl AxSigner {
             key_index
         };
 
-        let key = key_id(self.validator, slot, key_index);
+        let key = key_id(self.cluster, self.validator, slot, key_index);
         let body = match message.block_hash() {
             Some(block_hash) => {
                 AxSignatureBody::Block(Box::new(wots::sign(&self.seed, key, block_hash)))
@@ -546,10 +612,11 @@ mod tests {
     use super::*;
 
     const SLOTS_PER_EPOCH: u64 = 4;
+    const CLUSTER: AxClusterTag = AxClusterTag::new(&[42; 32]);
 
     fn signer(validator: u64) -> AxSigner {
         let seed = [validator as u8 + 1; 32];
-        AxSigner::new(seed, ValidatorIndex::new(validator))
+        AxSigner::new(seed, CLUSTER, ValidatorIndex::new(validator))
     }
 
     fn public_keys(signer: &AxSigner, first_slot: Slot) -> Arc<EpochPublicKeys> {
@@ -561,7 +628,7 @@ mod tests {
     fn exchange(signers: &[&AxSigner], first_slot: Slot) -> AxEpochKeys {
         let public_keys: Vec<_> = signers.iter().map(|s| public_keys(s, first_slot)).collect();
         let roots = public_keys.iter().map(|keys| keys.root()).collect();
-        let roots = AxEpochRoots::new(first_slot, SLOTS_PER_EPOCH, roots);
+        let roots = AxEpochRoots::new(CLUSTER, first_slot, SLOTS_PER_EPOCH, roots);
         let keys = AxEpochKeys::new(Arc::new(roots));
         for (validator, public_keys) in public_keys.into_iter().enumerate() {
             let validator = ValidatorIndex::new(validator as u64);
@@ -714,6 +781,48 @@ mod tests {
     }
 
     #[test]
+    fn clusters_have_different_keys() {
+        // the same seed and validator index in two clusters
+        let (seed, v, first_slot) = ([1; 32], ValidatorIndex::new(0), Slot::new(0));
+        let other_cluster = AxClusterTag::new(&[43; 32]);
+        let signer = AxSigner::new(seed, CLUSTER, v);
+        let other_signer = AxSigner::new(seed, other_cluster, v);
+        let keys = exchange(&[&signer], first_slot);
+        let in_other_cluster = |public_keys: Arc<EpochPublicKeys>| {
+            let roots = vec![public_keys.root()];
+            let roots = AxEpochRoots::new(other_cluster, first_slot, SLOTS_PER_EPOCH, roots);
+            let keys = AxEpochKeys::new(Arc::new(roots));
+            keys.insert(v, public_keys).unwrap();
+            keys
+        };
+        let other_keys = in_other_cluster(public_keys(&other_signer, first_slot));
+        // a validator that commits to its public keys of one cluster in the other one
+        let same_keys = in_other_cluster(public_keys(&signer, first_slot));
+
+        let slot = Slot::new(1);
+        for message in all_messages([7; 32]) {
+            let sig = signer.sign(slot, message).unwrap();
+            assert_eq!(sig.verify(&keys, v, slot, message), Ok(()));
+            assert_eq!(sig.verify(&other_keys, v, slot, message), INVALID);
+            assert_eq!(sig.verify(&same_keys, v, slot, message), INVALID);
+
+            // signing in both clusters reveals nothing of one key twice
+            let other_sig = other_signer.sign(slot, message).unwrap();
+            assert_eq!(other_sig.verify(&other_keys, v, slot, message), Ok(()));
+            assert_ne!(other_sig, sig);
+        }
+    }
+
+    #[test]
+    fn cluster_tag_is_the_start_of_the_identifier() {
+        let mut cluster_id = [42; 32];
+        cluster_id[CLUSTER_TAG_BYTES] = 0;
+        assert_eq!(AxClusterTag::new(&cluster_id), CLUSTER);
+        cluster_id[CLUSTER_TAG_BYTES - 1] = 0;
+        assert_ne!(AxClusterTag::new(&cluster_id), CLUSTER);
+    }
+
+    #[test]
     fn epochs_have_different_keys() {
         let (keys, signer) = setup();
         let v = ValidatorIndex::new(0);
@@ -744,7 +853,7 @@ mod tests {
             public_keys(&signer1, first_slot),
         );
         let roots = vec![keys0.root(), keys1.root()];
-        let roots = AxEpochRoots::new(first_slot, SLOTS_PER_EPOCH, roots);
+        let roots = AxEpochRoots::new(CLUSTER, first_slot, SLOTS_PER_EPOCH, roots);
         let keys = AxEpochKeys::new(Arc::new(roots));
         let (v0, v1) = (ValidatorIndex::new(0), ValidatorIndex::new(1));
         let slot = Slot::new(1);
@@ -773,7 +882,7 @@ mod tests {
             public_keys(&signer1, first_slot),
         );
         let roots = vec![keys0.root(), keys1.root()];
-        let roots = AxEpochRoots::new(first_slot, SLOTS_PER_EPOCH, roots);
+        let roots = AxEpochRoots::new(CLUSTER, first_slot, SLOTS_PER_EPOCH, roots);
         let keys = AxEpochKeys::new(Arc::new(roots));
         let (v0, v1) = (ValidatorIndex::new(0), ValidatorIndex::new(1));
 
@@ -805,7 +914,7 @@ mod tests {
         let short = signer.epoch_public_keys(Slot::new(0), 2);
         assert_ne!(short.root(), odd.root());
 
-        let roots = AxEpochRoots::new(Slot::new(0), 3, vec![odd.root()]);
+        let roots = AxEpochRoots::new(CLUSTER, Slot::new(0), 3, vec![odd.root()]);
         let keys = AxEpochKeys::new(Arc::new(roots));
         let v = ValidatorIndex::new(0);
         let wrong = Err(AxKeysError::WrongNumberOfSlots);

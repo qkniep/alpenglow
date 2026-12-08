@@ -59,13 +59,12 @@ const _: () = assert!(TARGET_SUM <= CHAINS * (CHAIN_LENGTH - 1));
 /// The randomness is hashed before the message, and derived from the secret seed.
 /// It has to be unpredictable to whoever chooses the message. Otherwise, they could
 /// search ahead of time for two messages that get the same chain positions, and have
-/// one of them signed. That takes about `2^105` hashes, or about `2^128` hashes for
-/// two messages that give the same SHA-256 state after the first block of the digest.
-/// As it is, either search only pays off if it was made for the randomness the signer
-/// is going to use, which is a guess that is right with probability `2^-104`.
+/// one of them signed. That takes about `2^105` hashes. As it is, the search only pays
+/// off if it was made for the randomness the signer is going to use, which is a guess
+/// that is right with probability `2^-104`.
 const RANDOMNESS_BYTES: usize = 13;
-// domain, key and randomness have to leave room for the message in the first block
-const _: () = assert!(1 + KEY_ID_BYTES + RANDOMNESS_BYTES <= BLOCK_BYTES - 32);
+// domain, key and randomness have to fit the first block of a message digest
+const _: () = assert!(1 + KEY_ID_BYTES + RANDOMNESS_BYTES <= BLOCK_BYTES);
 /// Number of bytes of the counter in a signature.
 ///
 /// The signer counts up until the message hits the target sum, which takes about `2^14` attempts.
@@ -94,7 +93,9 @@ enum Domain {
 }
 
 /// Number of bytes of a [`KeyId`].
-const KEY_ID_BYTES: usize = 17;
+///
+/// This is the most that leaves one step of a chain a single SHA-256 block to hash.
+pub const KEY_ID_BYTES: usize = 28;
 
 /// Identifies a one-time key among all keys of all signers.
 ///
@@ -196,7 +197,7 @@ fn secret(seed: &Seed, key: KeyId, domain: Domain, index: u8) -> HashValue {
 
 /// Number of bytes hashed in one step of a chain: domain, key, chain, position and value.
 const CHAIN_INPUT_BYTES: usize = 1 + KEY_ID_BYTES + 2 + HASH_BYTES;
-const _: () = assert!(CHAIN_INPUT_BYTES <= MAX_SINGLE_BLOCK_INPUT);
+const _: () = assert!(CHAIN_INPUT_BYTES == MAX_SINGLE_BLOCK_INPUT);
 
 /// Walks a chain from position `from` to position `to`.
 ///
@@ -221,30 +222,50 @@ fn compress(key: KeyId, ends: &[HashValue; CHAINS]) -> HashValue {
     hash_parts(Domain::PublicKey, key, &[ends.as_flattened()])
 }
 
-/// SHA-256 state after hashing everything but the counter of a message digest.
+/// SHA-256 state after the first block of a message digest.
 ///
-/// That prefix is `domain || key || randomness || 0 || message`, exactly one block,
+/// That block is `domain || key || randomness || 0`, where the zero bytes fill it up.
+/// Message and counter make up the second and last block, see [`message_block`],
 /// so that each attempt at finding a counter that hits the target sum costs a single
-/// compression. The zero bytes fill up the block.
-fn message_prefix(key: KeyId, randomness: &[u8; RANDOMNESS_BYTES], message: &[u8; 32]) -> [u32; 8] {
+/// compression.
+fn message_prefix(key: KeyId, randomness: &[u8; RANDOMNESS_BYTES]) -> [u32; 8] {
     let mut block = [0; BLOCK_BYTES];
     block[0] = Domain::Message as u8;
     block[1..1 + KEY_ID_BYTES].copy_from_slice(&key.0);
     block[1 + KEY_ID_BYTES..][..RANDOMNESS_BYTES].copy_from_slice(randomness);
-    block[BLOCK_BYTES - 32..].copy_from_slice(message);
     let mut state = SHA256_IV;
     sha2::block_api::compress256(&mut state, &[block]);
     state
 }
 
-/// Maps a message digest, given as its prefix and counter, to one position per chain.
+/// Number of bytes of input in the last block of a message digest: message and counter.
+const MESSAGE_INPUT_BYTES: usize = 32 + COUNTER_BYTES;
+
+/// Returns the last block of a message digest, `message || counter`, with a counter of zero.
+fn message_block(message: &[u8; 32]) -> [u8; BLOCK_BYTES] {
+    let mut block = [0; BLOCK_BYTES];
+    block[..32].copy_from_slice(message);
+    pad(
+        &mut block,
+        MESSAGE_INPUT_BYTES,
+        BLOCK_BYTES + MESSAGE_INPUT_BYTES,
+    );
+    block
+}
+
+/// Maps a message digest to one position per chain.
+///
+/// The digest is given as the state after its first block, see [`message_prefix`],
+/// and its last block, see [`message_block`], which the counter is written into.
 ///
 /// Returns `None` if the positions do not sum up to [`TARGET_SUM`].
-fn positions(prefix: &[u32; 8], counter: &[u8; COUNTER_BYTES]) -> Option<[u8; CHAINS]> {
-    let mut block = [0; BLOCK_BYTES];
-    block[..COUNTER_BYTES].copy_from_slice(counter);
-    pad(&mut block, COUNTER_BYTES, BLOCK_BYTES + COUNTER_BYTES);
-    let state = finish(*prefix, &block);
+fn positions(
+    prefix: &[u32; 8],
+    block: &mut [u8; BLOCK_BYTES],
+    counter: &[u8; COUNTER_BYTES],
+) -> Option<[u8; CHAINS]> {
+    block[32..MESSAGE_INPUT_BYTES].copy_from_slice(counter);
+    let state = finish(*prefix, block);
 
     // consume the digest `BITS_PER_CHAIN` bits at a time
     let mut positions = [0; CHAINS];
@@ -283,13 +304,14 @@ pub fn public_key(seed: &Seed, key: KeyId) -> HashValue {
 #[must_use]
 pub fn sign(seed: &Seed, key: KeyId, message: &[u8; 32]) -> Signature {
     let randomness = secret_randomness(seed, key, message);
-    let prefix = message_prefix(key, &randomness, message);
+    let prefix = message_prefix(key, &randomness);
+    let mut block = message_block(message);
 
     // search for the counter that makes the message hit the target sum
     let (counter, positions) = (0u32..1 << (8 * COUNTER_BYTES))
         .find_map(|counter| {
             let [counter @ .., _] = counter.to_le_bytes();
-            positions(&prefix, &counter).map(|positions| (counter, positions))
+            positions(&prefix, &mut block, &counter).map(|positions| (counter, positions))
         })
         .expect("some counter hits the target sum");
 
@@ -329,8 +351,9 @@ pub fn verify(
     message: &[u8; 32],
     signature: &Signature,
 ) -> bool {
-    let prefix = message_prefix(key, &signature.randomness, message);
-    let Some(positions) = positions(&prefix, &signature.counter) else {
+    let prefix = message_prefix(key, &signature.randomness);
+    let mut block = message_block(message);
+    let Some(positions) = positions(&prefix, &mut block, &signature.counter) else {
         return false;
     };
     let mut ends = [[0; HASH_BYTES]; CHAINS];
@@ -441,8 +464,8 @@ mod tests {
         let signature = sign(&seed, key(1), &[7; 32]);
         let other = sign(&seed, key(1), &[8; 32]);
         let positions_of = |message, signature: &Signature| {
-            let prefix = message_prefix(key(1), &signature.randomness, message);
-            positions(&prefix, &signature.counter).unwrap()
+            let prefix = message_prefix(key(1), &signature.randomness);
+            positions(&prefix, &mut message_block(message), &signature.counter).unwrap()
         };
         let signed = positions_of(&[7; 32], &signature);
         let wanted = positions_of(&[8; 32], &other);
@@ -478,14 +501,13 @@ mod tests {
         let mut input = vec![Domain::Message as u8];
         input.extend(key(1).0);
         input.extend(randomness);
-        input.push(0);
+        input.resize(BLOCK_BYTES, 0);
         input.extend(message);
         input.extend(counter);
         let expected = Sha256::digest(&input);
-        let mut block = [0; BLOCK_BYTES];
-        block[..COUNTER_BYTES].copy_from_slice(&counter);
-        pad(&mut block, COUNTER_BYTES, BLOCK_BYTES + COUNTER_BYTES);
-        let state = finish(message_prefix(key(1), &randomness, &message), &block);
+        let mut block = message_block(&message);
+        block[32..MESSAGE_INPUT_BYTES].copy_from_slice(&counter);
+        let state = finish(message_prefix(key(1), &randomness), &block);
         let digest: Vec<u8> = state.iter().flat_map(|word| word.to_be_bytes()).collect();
         assert_eq!(digest, expected.as_slice());
     }

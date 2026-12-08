@@ -177,7 +177,7 @@ mod tests {
 
     use super::ValidatorEpochInfo;
     use crate::crypto::Hash;
-    use crate::crypto::ax::{AxEpochRoots, AxMessage, AxSignatureError, AxSigner};
+    use crate::crypto::ax::{AxClusterTag, AxEpochRoots, AxMessage, AxSignatureError, AxSigner};
     use crate::test_utils::generate_validators;
     use crate::{Slot, Stake, ValidatorIndex};
 
@@ -206,10 +206,11 @@ mod tests {
         assert!(without_roots.ax_keys().is_none());
 
         let (first_slot, num_slots) = (Slot::new(0), 2);
-        let signer = AxSigner::new([1; 32], v1);
+        let cluster = AxClusterTag::new(&[42; 32]);
+        let signer = AxSigner::new([1; 32], cluster, v1);
         let public_keys = Arc::new(signer.epoch_public_keys(first_slot, num_slots));
         let roots = vec![Hash::random_for_test(), public_keys.root()];
-        let roots = AxEpochRoots::new(first_slot, num_slots, roots);
+        let roots = AxEpochRoots::new(cluster, first_slot, num_slots, roots);
         let epoch_info = Arc::new(epoch_info.with_ax_roots(roots));
 
         // the epoch info is shared, but what one node received is of no use to another

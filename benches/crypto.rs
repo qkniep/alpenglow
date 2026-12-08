@@ -200,7 +200,7 @@ fn verify_bls(bencher: divan::Bencher) {
 /// Arbitrary seed, key identifier and message for the WOTS-TS benchmarks.
 fn wots_inputs() -> (wots::Seed, wots::KeyId, [u8; 32]) {
     let mut rng = rand::rng();
-    let (mut seed, mut key, mut message) = ([0; 32], [0; 17], [0; 32]);
+    let (mut seed, mut key, mut message) = ([0; 32], [0; wots::KEY_ID_BYTES], [0; 32]);
     rng.fill_bytes(&mut seed);
     rng.fill_bytes(&mut key);
     rng.fill_bytes(&mut message);
