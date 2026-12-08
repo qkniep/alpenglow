@@ -182,6 +182,11 @@ fn hash_parts(domain: Domain, key: KeyId, parts: &[&[u8]]) -> HashValue {
         .expect("SHA-256 digest is longer than a hash value")
 }
 
+/// Derives the start of a chain, its secret value at position 0.
+pub(super) fn chain_start(seed: &Seed, key: KeyId, chain: usize) -> HashValue {
+    secret(seed, key, Domain::Chain, chain as u8)
+}
+
 /// Derives a secret value from the seed.
 fn secret(seed: &Seed, key: KeyId, domain: Domain, index: u8) -> HashValue {
     // the seed has a fixed length and comes first, so this is a PRF like prefix-MAC
@@ -202,7 +207,13 @@ const _: () = assert!(CHAIN_INPUT_BYTES == MAX_SINGLE_BLOCK_INPUT);
 /// Walks a chain from position `from` to position `to`.
 ///
 /// Each step hashes `domain || key || chain || position || value`, a single SHA-256 block.
-fn walk(key: KeyId, chain: usize, mut value: HashValue, from: usize, to: usize) -> HashValue {
+pub(super) fn walk(
+    key: KeyId,
+    chain: usize,
+    mut value: HashValue,
+    from: usize,
+    to: usize,
+) -> HashValue {
     debug_assert!(from <= to && to < CHAIN_LENGTH);
     let mut block = [0; BLOCK_BYTES];
     block[0] = Domain::Chain as u8;
@@ -218,7 +229,7 @@ fn walk(key: KeyId, chain: usize, mut value: HashValue, from: usize, to: usize) 
 }
 
 /// Compresses the chain ends into the public key.
-fn compress(key: KeyId, ends: &[HashValue; CHAINS]) -> HashValue {
+pub(super) fn compress(key: KeyId, ends: &[HashValue]) -> HashValue {
     hash_parts(Domain::PublicKey, key, &[ends.as_flattened()])
 }
 
@@ -291,7 +302,7 @@ fn positions(
 pub fn public_key(seed: &Seed, key: KeyId) -> HashValue {
     let mut ends = [[0; HASH_BYTES]; CHAINS];
     for (chain, end) in ends.iter_mut().enumerate() {
-        let start = secret(seed, key, Domain::Chain, chain as u8);
+        let start = chain_start(seed, key, chain);
         *end = walk(key, chain, start, 0, CHAIN_LENGTH - 1);
     }
     compress(key, &ends)
@@ -317,7 +328,7 @@ pub fn sign(seed: &Seed, key: KeyId, message: &[u8; 32]) -> Signature {
 
     let mut chains = [[0; HASH_BYTES]; CHAINS];
     for (chain, (element, position)) in chains.iter_mut().zip(positions).enumerate() {
-        let start = secret(seed, key, Domain::Chain, chain as u8);
+        let start = chain_start(seed, key, chain);
         *element = walk(key, chain, start, 0, usize::from(position));
     }
     Signature {

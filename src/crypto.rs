@@ -9,6 +9,7 @@
 pub mod aggsig;
 pub mod ax;
 pub(crate) mod cipher;
+pub mod coded;
 pub mod hash;
 pub mod merkle;
 pub mod signature;
