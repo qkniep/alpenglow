@@ -10,6 +10,9 @@
 //!   Never signing two messages with one key thus comes down to never equivocating.
 //! - Messages that carry nothing but their type and slot are signed by revealing
 //!   the preimage of a commitment, which takes 24 bytes instead of a full signature.
+//! - Notarization approvals are signed with a coded signature (see [`super::coded`]),
+//!   as all correct ones of a slot are for the same block. Each validator signs only
+//!   a few symbols of an encoding of the block hash, the more the more stake it has.
 //! - Validators hold the one-time public keys of all validators for the epoch,
 //!   see [`AxEpochKeys`], so signatures carry no Merkle path to a long-term public key.
 //! - All keys are bound to their cluster, see [`AxClusterTag`],
@@ -28,6 +31,11 @@
 //!
 //! [`AxSigner`] keeps track of used keys in memory only. A validator that restarts
 //! forgets what it signed, and could then sign a second message with a used key.
+//!
+//! The signature of a notarization approval is also valid for every other block hash
+//! whose encoding has the same symbols at the signer's positions. For any other hash,
+//! that holds for validators with at most 10% of the stake. Whoever counts
+//! notarization approvals has to allow for that; consensus does not use Ax yet.
 
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
@@ -39,6 +47,7 @@ use wincode::config::Config;
 use wincode::{SchemaRead, SchemaWrite};
 
 use super::Hash;
+use super::coded::{self, PositionRange, Positions};
 use super::merkle::MerkleTree;
 use super::wots::{self, HashValue, KEY_ID_BYTES, KeyId, Seed};
 use crate::{Slot, ValidatorIndex};
@@ -57,7 +66,7 @@ pub enum AxMessage {
     NotarVote([u8; 32]),
     /// One of up to three notar-fallback votes.
     NotarFallbackVote([u8; 32]),
-    /// The notarization approval.
+    /// The notarization approval, the only message with a coded signature.
     NotarApproval([u8; 32]),
     /// One of up to four notar-fallback approvals.
     NotarFallbackApproval([u8; 32]),
@@ -93,7 +102,8 @@ impl AxMessage {
 
     /// Returns the hash of the block this message is about, if it is about one.
     ///
-    /// Such messages are signed with a full one-time signature of the block hash.
+    /// Such messages are signed with a full one-time signature of the block hash,
+    /// or a coded one in case of the notarization approval.
     /// All others are fully determined by their key, and signed by revealing a preimage.
     const fn block_hash(&self) -> Option<&[u8; 32]> {
         match self {
@@ -112,7 +122,12 @@ impl AxMessage {
 
 /// Number of keys per slot that sign a block hash, the first ones of the slot.
 const BLOCK_KEYS_PER_SLOT: u8 = 9;
+/// Index of the one key among them with coded signatures, that of the notarization approval.
+const NOTAR_APPROVAL_KEY: u8 = 4;
 const _: () = {
+    let notar_approval = AxMessage::NotarApproval([0; 32]).key_indices();
+    assert!(notar_approval.start == NOTAR_APPROVAL_KEY);
+    assert!(notar_approval.end == NOTAR_APPROVAL_KEY + 1);
     let last_block_message = AxMessage::NotarFallbackApproval([0; 32]);
     assert!(last_block_message.key_indices().end == BLOCK_KEYS_PER_SLOT);
     assert!(AxMessage::FinalApproval.key_indices().end as usize == KEYS_PER_SLOT);
@@ -160,15 +175,21 @@ fn key_id(cluster: AxClusterTag, validator: ValidatorIndex, slot: Slot, key_inde
 }
 
 /// Derives the public key of one of a validator's one-time keys.
+///
+/// `positions` are those of the validator, which decide how many symbols
+/// its key for the notarization approval signs.
 fn public_key(
     seed: &Seed,
     cluster: AxClusterTag,
     validator: ValidatorIndex,
     slot: Slot,
     key_index: u8,
+    positions: &PositionRange,
 ) -> HashValue {
     let key = key_id(cluster, validator, slot, key_index);
-    if key_index < BLOCK_KEYS_PER_SLOT {
+    if key_index == NOTAR_APPROVAL_KEY {
+        coded::public_key(seed, key, positions)
+    } else if key_index < BLOCK_KEYS_PER_SLOT {
         wots::public_key(seed, key)
     } else {
         wots::commitment(key, &wots::preimage(seed, key))
@@ -190,6 +211,8 @@ pub struct AxSignature {
 enum AxSignatureBody {
     /// One-time signature of a block hash.
     Block(Box<wots::Signature>),
+    /// Coded one-time signature of a block hash.
+    Coded(coded::Signature),
     /// Preimage of the public key, for messages that are determined by their key.
     Preimage(HashValue),
 }
@@ -199,7 +222,7 @@ enum AxSignatureBody {
 
 // SAFETY: `TYPE_META` is the default `Dynamic`, which carries no obligation.
 // `size_of` returns exactly the bytes `write` produces:
-// one for the key index, then either the one-time signature or the preimage.
+// one for the key index, then the one-time signature, the coded one or the preimage.
 unsafe impl<C: Config> SchemaWrite<C> for AxSignature {
     type Src = Self;
 
@@ -207,6 +230,9 @@ unsafe impl<C: Config> SchemaWrite<C> for AxSignature {
         let body = match &src.body {
             AxSignatureBody::Block(signature) => {
                 <wots::Signature as SchemaWrite<C>>::size_of(signature)?
+            }
+            AxSignatureBody::Coded(signature) => {
+                <coded::Signature as SchemaWrite<C>>::size_of(signature)?
             }
             AxSignatureBody::Preimage(preimage) => preimage.len(),
         };
@@ -218,6 +244,9 @@ unsafe impl<C: Config> SchemaWrite<C> for AxSignature {
         match &src.body {
             AxSignatureBody::Block(signature) => {
                 <wots::Signature as SchemaWrite<C>>::write(writer, signature)
+            }
+            AxSignatureBody::Coded(signature) => {
+                <coded::Signature as SchemaWrite<C>>::write(writer, signature)
             }
             AxSignatureBody::Preimage(preimage) => Ok(writer.write(preimage)?),
         }
@@ -235,7 +264,9 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for AxSignature {
         dst: &mut MaybeUninit<Self::Dst>,
     ) -> wincode::ReadResult<()> {
         let key_index = reader.take_byte()?;
-        let body = if key_index < BLOCK_KEYS_PER_SLOT {
+        let body = if key_index == NOTAR_APPROVAL_KEY {
+            AxSignatureBody::Coded(<coded::Signature as SchemaRead<'de, C>>::get(&mut reader)?)
+        } else if key_index < BLOCK_KEYS_PER_SLOT {
             let signature = <wots::Signature as SchemaRead<'de, C>>::get(&mut reader)?;
             AxSignatureBody::Block(Box::new(signature))
         } else if usize::from(key_index) < KEYS_PER_SLOT {
@@ -286,6 +317,11 @@ impl AxSignature {
             (AxSignatureBody::Block(signature), Some(block_hash)) => {
                 wots::verify(&public_key, key, block_hash, signature)
             }
+            (AxSignatureBody::Coded(signature), Some(block_hash)) => {
+                let positions = keys.positions().of(signer);
+                let positions = positions.ok_or(AxSignatureError::UnknownPublicKeys)?;
+                coded::verify(&public_key, key, block_hash, positions, signature)
+            }
             (AxSignatureBody::Preimage(preimage), None) => {
                 wots::commitment(key, preimage) == public_key
             }
@@ -316,12 +352,13 @@ impl EpochPublicKeys {
         validator: ValidatorIndex,
         first_slot: Slot,
         num_slots: u64,
+        positions: &PositionRange,
     ) -> Self {
         assert!(num_slots > 0);
         let slot_keys = |offset: u64| {
             let slot = Slot::new(first_slot.inner() + offset);
             std::array::from_fn(|key_index| {
-                public_key(seed, cluster, validator, slot, key_index as u8)
+                public_key(seed, cluster, validator, slot, key_index as u8, positions)
             })
         };
         let threads = std::thread::available_parallelism().map_or(1, usize::from) as u64;
@@ -364,6 +401,7 @@ impl EpochPublicKeys {
 ///
 /// This is what the validators committed to on chain before the epoch,
 /// so it is the same for all validators, like the validator set of the epoch.
+/// With it come the positions of the validators, which follow from their stakes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AxEpochRoots {
     /// The cluster the epoch is of.
@@ -374,6 +412,8 @@ pub struct AxEpochRoots {
     num_slots: u64,
     /// Root of each validator's public keys, see [`EpochPublicKeys::root`].
     roots: Vec<Hash>,
+    /// Which symbols each validator signs in a notarization approval.
+    positions: Positions,
 }
 
 impl AxEpochRoots {
@@ -381,18 +421,26 @@ impl AxEpochRoots {
     /// in the given cluster.
     ///
     /// `roots` holds the root of each validator's public keys, in order of validator index.
+    /// `positions` are the positions of the same validators.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is not exactly one root per validator that has positions.
     #[must_use]
     pub const fn new(
         cluster: AxClusterTag,
         first_slot: Slot,
         num_slots: u64,
         roots: Vec<Hash>,
+        positions: Positions,
     ) -> Self {
+        assert!(roots.len() == positions.num_validators());
         Self {
             cluster,
             first_slot,
             num_slots,
             roots,
+            positions,
         }
     }
 
@@ -400,6 +448,12 @@ impl AxEpochRoots {
     #[must_use]
     pub const fn num_validators(&self) -> usize {
         self.roots.len()
+    }
+
+    /// Returns the positions of the validators of the epoch.
+    #[must_use]
+    pub const fn positions(&self) -> &Positions {
+        &self.positions
     }
 }
 
@@ -465,6 +519,14 @@ impl AxEpochKeys {
         }
         stored.get_or_init(|| keys);
         Ok(())
+    }
+
+    /// Returns the positions of the validators of the epoch.
+    ///
+    /// A signer needs them to sign a notarization approval, see [`AxSigner::sign`].
+    #[must_use]
+    pub fn positions(&self) -> &Positions {
+        &self.roots.positions
     }
 
     /// Looks up one of a validator's one-time public keys.
@@ -541,25 +603,37 @@ impl AxSigner {
     /// Derives the public keys for the epoch of `num_slots` slots starting at `first_slot`.
     ///
     /// Others need them to verify what this signer signs for the slots of that epoch.
+    /// `positions` are the positions of the validators of that epoch.
     ///
-    /// This is expensive, about 0.3 ms per slot on a single core.
+    /// This is expensive, about 0.4 ms per slot on a single core.
     /// The work is spread over all available cores.
     ///
     /// # Panics
     ///
-    /// Panics if `num_slots` is zero.
+    /// Panics if `num_slots` is zero, or if `positions` holds none for this validator.
     #[must_use]
-    pub fn epoch_public_keys(&self, first_slot: Slot, num_slots: u64) -> EpochPublicKeys {
+    pub fn epoch_public_keys(
+        &self,
+        first_slot: Slot,
+        num_slots: u64,
+        positions: &Positions,
+    ) -> EpochPublicKeys {
         let Self {
             seed,
             cluster,
             validator,
             ..
         } = self;
-        EpochPublicKeys::generate(seed, *cluster, *validator, first_slot, num_slots)
+        let positions = positions
+            .of(*validator)
+            .expect("signer is a validator of the epoch");
+        EpochPublicKeys::generate(seed, *cluster, *validator, first_slot, num_slots, positions)
     }
 
     /// Signs a message for the given slot.
+    ///
+    /// `positions` are the positions of the validators of the epoch of that slot,
+    /// the ones the public keys of that epoch were derived with.
     ///
     /// Signing the same message again gives the same signature.
     ///
@@ -569,8 +643,15 @@ impl AxSigner {
     ///
     /// Also returns `None` for slots more than [`USED_KEYS_RETENTION_SLOTS`] before the
     /// highest slot signed for so far, as it is no longer known which of their keys were used.
+    /// And it returns `None` if `positions` holds none for this validator.
     #[must_use]
-    pub fn sign(&self, slot: Slot, message: AxMessage) -> Option<AxSignature> {
+    pub fn sign(
+        &self,
+        slot: Slot,
+        message: AxMessage,
+        positions: &Positions,
+    ) -> Option<AxSignature> {
+        let positions = positions.of(self.validator)?;
         // pick the key that already signed this message, or else the first unused one
         let signed_hash = message.block_hash().copied().unwrap_or_default();
         let key_index = {
@@ -595,6 +676,9 @@ impl AxSigner {
 
         let key = key_id(self.cluster, self.validator, slot, key_index);
         let body = match message.block_hash() {
+            Some(block_hash) if key_index == NOTAR_APPROVAL_KEY => {
+                AxSignatureBody::Coded(coded::sign(&self.seed, key, block_hash, positions))
+            }
             Some(block_hash) => {
                 AxSignatureBody::Block(Box::new(wots::sign(&self.seed, key, block_hash)))
             }
@@ -610,6 +694,7 @@ mod tests {
 
     use super::wots::HASH_BYTES;
     use super::*;
+    use crate::Stake;
 
     const SLOTS_PER_EPOCH: u64 = 4;
     const CLUSTER: AxClusterTag = AxClusterTag::new(&[42; 32]);
@@ -619,22 +704,46 @@ mod tests {
         AxSigner::new(seed, CLUSTER, ValidatorIndex::new(validator))
     }
 
-    fn public_keys(signer: &AxSigner, first_slot: Slot) -> Arc<EpochPublicKeys> {
-        Arc::new(signer.epoch_public_keys(first_slot, SLOTS_PER_EPOCH))
+    // positions of validators with the given stakes
+    fn positions(stakes: &[u64]) -> Positions {
+        let stakes: Vec<Stake> = stakes.iter().copied().map(Stake::new).collect();
+        Positions::new(&stakes)
     }
 
-    // what happens before an epoch: all signers, in order of validator index, derive their
-    // public keys and commit to the roots, then a validator receives all of the public keys
-    fn exchange(signers: &[&AxSigner], first_slot: Slot) -> AxEpochKeys {
-        let public_keys: Vec<_> = signers.iter().map(|s| public_keys(s, first_slot)).collect();
+    fn public_keys(
+        signer: &AxSigner,
+        first_slot: Slot,
+        positions: &Positions,
+    ) -> Arc<EpochPublicKeys> {
+        Arc::new(signer.epoch_public_keys(first_slot, SLOTS_PER_EPOCH, positions))
+    }
+
+    // what happens before an epoch: all signers, in order of validator index and with the
+    // given stakes, derive their public keys and commit to the roots,
+    // then a validator receives all of the public keys
+    fn exchange_with_stakes(
+        signers: &[&AxSigner],
+        stakes: &[u64],
+        first_slot: Slot,
+    ) -> AxEpochKeys {
+        let positions = positions(stakes);
+        let public_keys = signers
+            .iter()
+            .map(|s| public_keys(s, first_slot, &positions));
+        let public_keys: Vec<_> = public_keys.collect();
         let roots = public_keys.iter().map(|keys| keys.root()).collect();
-        let roots = AxEpochRoots::new(CLUSTER, first_slot, SLOTS_PER_EPOCH, roots);
+        let roots = AxEpochRoots::new(CLUSTER, first_slot, SLOTS_PER_EPOCH, roots, positions);
         let keys = AxEpochKeys::new(Arc::new(roots));
         for (validator, public_keys) in public_keys.into_iter().enumerate() {
             let validator = ValidatorIndex::new(validator as u64);
             keys.insert(validator, public_keys).unwrap();
         }
         keys
+    }
+
+    // the same for signers of equal stake
+    fn exchange(signers: &[&AxSigner], first_slot: Slot) -> AxEpochKeys {
+        exchange_with_stakes(signers, &vec![1; signers.len()], first_slot)
     }
 
     fn setup() -> (AxEpochKeys, AxSigner) {
@@ -676,10 +785,11 @@ mod tests {
     #[test]
     fn sign_and_verify_all_messages() {
         let (keys, signer) = setup();
+        let positions = keys.positions();
         let v = ValidatorIndex::new(0);
         let slot = Slot::new(1);
         for message in all_messages([7; 32]) {
-            let sig = signer.sign(slot, message).unwrap();
+            let sig = signer.sign(slot, message, positions).unwrap();
             assert_eq!(sig.verify(&keys, v, slot, message), Ok(()));
 
             // as another kind of message or about another block, for another slot or signer
@@ -698,15 +808,18 @@ mod tests {
     #[test]
     fn signature_serialization() {
         let (keys, signer) = setup();
+        let positions = keys.positions();
         let v = ValidatorIndex::new(0);
         let slot = Slot::new(1);
         for message in all_messages([7; 32]) {
-            let sig = signer.sign(slot, message).unwrap();
+            let sig = signer.sign(slot, message, positions).unwrap();
             let bytes = crate::serialize(&sig);
-            // nothing but the key index on top of the one-time signature or the preimage
-            let body = match message.block_hash() {
-                Some(_) => wots::SIGNATURE_BYTES,
-                None => HASH_BYTES,
+            // nothing but the key index on top of the one-time signature or the preimage;
+            // the coded signature of the whole hash comes with its number of chains
+            let body = match message {
+                AxMessage::NotarApproval(_) => 1 + coded::MAX_CHAINS * HASH_BYTES,
+                _ if message.block_hash().is_some() => wots::SIGNATURE_BYTES,
+                _ => HASH_BYTES,
             };
             assert_eq!(bytes.len(), 1 + body);
             assert_eq!(wincode::deserialize::<AxSignature>(&bytes).unwrap(), sig);
@@ -729,40 +842,50 @@ mod tests {
     #[test]
     fn keys_are_never_reused() {
         let (keys, signer) = setup();
+        let positions = keys.positions();
         let v = ValidatorIndex::new(0);
         let slot = Slot::new(1);
 
         // one notar vote per slot, signing it again is fine
-        let first = signer.sign(slot, AxMessage::NotarVote([1; 32])).unwrap();
-        let again = signer.sign(slot, AxMessage::NotarVote([1; 32]));
+        let first = signer
+            .sign(slot, AxMessage::NotarVote([1; 32]), positions)
+            .unwrap();
+        let again = signer.sign(slot, AxMessage::NotarVote([1; 32]), positions);
         assert_eq!(again, Some(first));
-        assert_eq!(signer.sign(slot, AxMessage::NotarVote([2; 32])), None);
+        assert_eq!(
+            signer.sign(slot, AxMessage::NotarVote([2; 32]), positions),
+            None
+        );
         // other slots have their own key
-        let next_slot = signer.sign(slot.next(), AxMessage::NotarVote([2; 32]));
+        let next_slot = signer.sign(slot.next(), AxMessage::NotarVote([2; 32]), positions);
         assert!(next_slot.is_some());
 
         // three notar-fallback votes per slot, each with its own key
         let mut sigs = Vec::new();
         for block in 1..=3 {
             let message = AxMessage::NotarFallbackVote([block; 32]);
-            let sig = signer.sign(slot, message).unwrap();
+            let sig = signer.sign(slot, message, positions).unwrap();
             assert_eq!(sig.verify(&keys, v, slot, message), Ok(()));
             sigs.push(sig);
         }
         let key_indices: BTreeSet<u8> = sigs.iter().map(|sig| sig.key_index).collect();
         assert_eq!(key_indices.len(), 3);
-        let fourth = signer.sign(slot, AxMessage::NotarFallbackVote([4; 32]));
+        let fourth = signer.sign(slot, AxMessage::NotarFallbackVote([4; 32]), positions);
         assert_eq!(fourth, None);
         // signing one of them again uses the same key as before
-        let again = signer.sign(slot, AxMessage::NotarFallbackVote([2; 32]));
+        let again = signer.sign(slot, AxMessage::NotarFallbackVote([2; 32]), positions);
         assert_eq!(again.as_ref(), Some(&sigs[1]));
 
         // four notar-fallback approvals
         for block in 1..=4 {
-            let sig = signer.sign(slot, AxMessage::NotarFallbackApproval([block; 32]));
+            let sig = signer.sign(
+                slot,
+                AxMessage::NotarFallbackApproval([block; 32]),
+                positions,
+            );
             assert!(sig.is_some());
         }
-        let fifth = signer.sign(slot, AxMessage::NotarFallbackApproval([5; 32]));
+        let fifth = signer.sign(slot, AxMessage::NotarFallbackApproval([5; 32]), positions);
         assert_eq!(fifth, None);
     }
 
@@ -770,10 +893,11 @@ mod tests {
     fn validators_have_different_keys() {
         let (signer0, signer1) = (signer(0), signer(1));
         let keys = exchange(&[&signer0, &signer1], Slot::new(0));
+        let positions = keys.positions();
         let (v0, v1) = (ValidatorIndex::new(0), ValidatorIndex::new(1));
         let slot = Slot::new(1);
-        let sig0 = signer0.sign(slot, AxMessage::FinalVote).unwrap();
-        let sig1 = signer1.sign(slot, AxMessage::FinalVote).unwrap();
+        let sig0 = signer0.sign(slot, AxMessage::FinalVote, positions).unwrap();
+        let sig1 = signer1.sign(slot, AxMessage::FinalVote, positions).unwrap();
         assert_eq!(sig0.verify(&keys, v0, slot, AxMessage::FinalVote), Ok(()));
         assert_eq!(sig1.verify(&keys, v1, slot, AxMessage::FinalVote), Ok(()));
         assert_eq!(sig0.verify(&keys, v1, slot, AxMessage::FinalVote), INVALID);
@@ -788,26 +912,29 @@ mod tests {
         let signer = AxSigner::new(seed, CLUSTER, v);
         let other_signer = AxSigner::new(seed, other_cluster, v);
         let keys = exchange(&[&signer], first_slot);
+        let positions = keys.positions();
         let in_other_cluster = |public_keys: Arc<EpochPublicKeys>| {
             let roots = vec![public_keys.root()];
-            let roots = AxEpochRoots::new(other_cluster, first_slot, SLOTS_PER_EPOCH, roots);
+            let positions = positions.clone();
+            let roots =
+                AxEpochRoots::new(other_cluster, first_slot, SLOTS_PER_EPOCH, roots, positions);
             let keys = AxEpochKeys::new(Arc::new(roots));
             keys.insert(v, public_keys).unwrap();
             keys
         };
-        let other_keys = in_other_cluster(public_keys(&other_signer, first_slot));
+        let other_keys = in_other_cluster(public_keys(&other_signer, first_slot, positions));
         // a validator that commits to its public keys of one cluster in the other one
-        let same_keys = in_other_cluster(public_keys(&signer, first_slot));
+        let same_keys = in_other_cluster(public_keys(&signer, first_slot, positions));
 
         let slot = Slot::new(1);
         for message in all_messages([7; 32]) {
-            let sig = signer.sign(slot, message).unwrap();
+            let sig = signer.sign(slot, message, positions).unwrap();
             assert_eq!(sig.verify(&keys, v, slot, message), Ok(()));
             assert_eq!(sig.verify(&other_keys, v, slot, message), INVALID);
             assert_eq!(sig.verify(&same_keys, v, slot, message), INVALID);
 
             // signing in both clusters reveals nothing of one key twice
-            let other_sig = other_signer.sign(slot, message).unwrap();
+            let other_sig = other_signer.sign(slot, message, positions).unwrap();
             assert_eq!(other_sig.verify(&other_keys, v, slot, message), Ok(()));
             assert_ne!(other_sig, sig);
         }
@@ -823,11 +950,68 @@ mod tests {
     }
 
     #[test]
+    fn notar_approvals_sign_more_with_more_stake() {
+        // 97% of the stake, 2%, and two validators that share a position with 0.4% together
+        let stakes = [485, 10, 1, 1, 1, 1, 1];
+        let signers: Vec<AxSigner> = (0..stakes.len() as u64).map(signer).collect();
+        let keys = exchange_with_stakes(&signers.iter().collect::<Vec<_>>(), &stakes, Slot::new(0));
+        let positions = keys.positions();
+        let symbols = |v: u64| positions.of(ValidatorIndex::new(v)).unwrap().num_symbols();
+        assert_eq!([0, 1, 2, 3].map(symbols), [coded::DIMENSION, 5, 1, 1]);
+        assert_eq!(
+            positions.of(ValidatorIndex::new(2)),
+            positions.of(ValidatorIndex::new(3))
+        );
+
+        let slot = Slot::new(1);
+        let message = AxMessage::NotarApproval([7; 32]);
+        let mut sizes = Vec::new();
+        for (v, signer) in (0..).map(ValidatorIndex::new).zip(&signers) {
+            let sig = signer.sign(slot, message, positions).unwrap();
+            assert_eq!(sig.verify(&keys, v, slot, message), Ok(()));
+            let bytes = crate::serialize(&sig);
+            assert_eq!(wincode::deserialize::<AxSignature>(&bytes).unwrap(), sig);
+            sizes.push(bytes.len());
+
+            // not as that of another validator, not even one that signs the same symbol
+            for other in (0..stakes.len() as u64).map(ValidatorIndex::new) {
+                let expected = if other == v { Ok(()) } else { INVALID };
+                assert_eq!(sig.verify(&keys, other, slot, message), expected);
+            }
+            // a key that signed for one block does not sign for another one
+            assert_eq!(
+                signer.sign(slot, AxMessage::NotarApproval([8; 32]), positions),
+                None
+            );
+        }
+        // key index and number of chains, then one hash value per chain
+        let size = |chains: usize| 2 + chains * HASH_BYTES;
+        assert_eq!(
+            sizes[..4],
+            [size(coded::MAX_CHAINS), size(12), size(4), size(4)]
+        );
+    }
+
+    #[test]
+    fn signing_needs_positions() {
+        let (keys, signer) = setup();
+        let stranger = AxSigner::new([9; 32], CLUSTER, ValidatorIndex::new(1));
+        let slot = Slot::new(1);
+        for message in all_messages([7; 32]) {
+            assert!(signer.sign(slot, message, keys.positions()).is_some());
+            assert_eq!(stranger.sign(slot, message, keys.positions()), None);
+        }
+    }
+
+    #[test]
     fn epochs_have_different_keys() {
         let (keys, signer) = setup();
+        let positions = keys.positions();
         let v = ValidatorIndex::new(0);
         let far_slot = Slot::new(5 * SLOTS_PER_EPOCH + 1);
-        let sig = signer.sign(far_slot, AxMessage::SkipVote).unwrap();
+        let sig = signer
+            .sign(far_slot, AxMessage::SkipVote, positions)
+            .unwrap();
         // the public keys of the first epoch are of no use for the slots of a later one
         assert_eq!(sig.verify(&keys, v, far_slot, AxMessage::SkipVote), UNKNOWN);
 
@@ -839,7 +1023,7 @@ mod tests {
         assert_ne!(far_keys.roots.roots, keys.roots.roots);
         // nor are those of the later epoch for the slots before and after it
         for slot in [Slot::new(1), Slot::new(6 * SLOTS_PER_EPOCH)] {
-            let sig = signer.sign(slot, AxMessage::SkipVote).unwrap();
+            let sig = signer.sign(slot, AxMessage::SkipVote, positions).unwrap();
             assert_eq!(sig.verify(&far_keys, v, slot, AxMessage::SkipVote), UNKNOWN);
         }
     }
@@ -848,16 +1032,23 @@ mod tests {
     fn unknown_keys_do_not_verify() {
         let (signer0, signer1) = (signer(0), signer(1));
         let first_slot = Slot::new(0);
+        let positions = &positions(&[1, 1]);
         let (keys0, keys1) = (
-            public_keys(&signer0, first_slot),
-            public_keys(&signer1, first_slot),
+            public_keys(&signer0, first_slot, positions),
+            public_keys(&signer1, first_slot, positions),
         );
         let roots = vec![keys0.root(), keys1.root()];
-        let roots = AxEpochRoots::new(CLUSTER, first_slot, SLOTS_PER_EPOCH, roots);
+        let roots = AxEpochRoots::new(
+            CLUSTER,
+            first_slot,
+            SLOTS_PER_EPOCH,
+            roots,
+            positions.clone(),
+        );
         let keys = AxEpochKeys::new(Arc::new(roots));
         let (v0, v1) = (ValidatorIndex::new(0), ValidatorIndex::new(1));
         let slot = Slot::new(1);
-        let sig = signer0.sign(slot, AxMessage::SkipVote).unwrap();
+        let sig = signer0.sign(slot, AxMessage::SkipVote, positions).unwrap();
 
         // not until the public keys of the signer were received, whoever else's were
         assert_eq!(sig.verify(&keys, v0, slot, AxMessage::SkipVote), UNKNOWN);
@@ -877,19 +1068,26 @@ mod tests {
     fn public_keys_are_checked_against_root() {
         let (signer0, signer1) = (signer(0), signer(1));
         let first_slot = Slot::new(0);
+        let positions = &positions(&[1, 1]);
         let (keys0, keys1) = (
-            public_keys(&signer0, first_slot),
-            public_keys(&signer1, first_slot),
+            public_keys(&signer0, first_slot, positions),
+            public_keys(&signer1, first_slot, positions),
         );
         let roots = vec![keys0.root(), keys1.root()];
-        let roots = AxEpochRoots::new(CLUSTER, first_slot, SLOTS_PER_EPOCH, roots);
+        let roots = AxEpochRoots::new(
+            CLUSTER,
+            first_slot,
+            SLOTS_PER_EPOCH,
+            roots,
+            positions.clone(),
+        );
         let keys = AxEpochKeys::new(Arc::new(roots));
         let (v0, v1) = (ValidatorIndex::new(0), ValidatorIndex::new(1));
 
         // public keys of another validator, of another epoch, or for a validator without root
         let mismatch = Err(AxKeysError::RootMismatch);
         assert_eq!(keys.insert(v0, Arc::clone(&keys1)), mismatch);
-        let next_epoch = public_keys(&signer0, Slot::new(SLOTS_PER_EPOCH));
+        let next_epoch = public_keys(&signer0, Slot::new(SLOTS_PER_EPOCH), positions);
         assert_eq!(keys.insert(v0, next_epoch), mismatch);
         let stranger = ValidatorIndex::new(2);
         let unknown = Err(AxKeysError::UnknownValidator);
@@ -906,15 +1104,16 @@ mod tests {
         // neither a slot too few nor one too many, not even a copy of the last one,
         // which a Merkle tree that pairs an odd node out with itself would not notice
         let signer = signer(0);
-        let odd = signer.epoch_public_keys(Slot::new(0), 3);
+        let positions = positions(&[1]);
+        let odd = signer.epoch_public_keys(Slot::new(0), 3, &positions);
         let mut slots = odd.slots.clone();
         slots.push(odd.slots[2]);
         let padded = EpochPublicKeys { slots };
         assert_ne!(padded.root(), odd.root());
-        let short = signer.epoch_public_keys(Slot::new(0), 2);
+        let short = signer.epoch_public_keys(Slot::new(0), 2, &positions);
         assert_ne!(short.root(), odd.root());
 
-        let roots = AxEpochRoots::new(CLUSTER, Slot::new(0), 3, vec![odd.root()]);
+        let roots = AxEpochRoots::new(CLUSTER, Slot::new(0), 3, vec![odd.root()], positions);
         let keys = AxEpochKeys::new(Arc::new(roots));
         let v = ValidatorIndex::new(0);
         let wrong = Err(AxKeysError::WrongNumberOfSlots);
@@ -925,24 +1124,34 @@ mod tests {
 
     #[test]
     fn forgotten_slots_are_never_signed_for() {
-        let (_, signer) = setup();
+        let (keys, signer) = setup();
+        let positions = keys.positions();
         let (old, recent) = (Slot::new(1), Slot::new(10));
         let far = Slot::new(recent.inner() + USED_KEYS_RETENTION_SLOTS);
-        let first = signer.sign(old, AxMessage::NotarVote([1; 32]));
+        let first = signer.sign(old, AxMessage::NotarVote([1; 32]), positions);
         assert!(first.is_some());
 
         // signing far ahead forgets which keys of the old slot were used,
         // so not even the same message is signed for it again
-        assert!(signer.sign(far, AxMessage::SkipVote).is_some());
-        assert_eq!(signer.sign(old, AxMessage::NotarVote([2; 32])), None);
-        assert_eq!(signer.sign(old, AxMessage::NotarVote([1; 32])), None);
-        assert_eq!(signer.sign(old, AxMessage::SkipVote), None);
+        assert!(signer.sign(far, AxMessage::SkipVote, positions).is_some());
+        assert_eq!(
+            signer.sign(old, AxMessage::NotarVote([2; 32]), positions),
+            None
+        );
+        assert_eq!(
+            signer.sign(old, AxMessage::NotarVote([1; 32]), positions),
+            None
+        );
+        assert_eq!(signer.sign(old, AxMessage::SkipVote, positions), None);
 
         // slots within the retention window are unaffected, and so are later ones
-        let first = signer.sign(recent, AxMessage::NotarVote([1; 32]));
+        let first = signer.sign(recent, AxMessage::NotarVote([1; 32]), positions);
         assert!(first.is_some());
-        assert_eq!(signer.sign(recent, AxMessage::NotarVote([2; 32])), None);
+        assert_eq!(
+            signer.sign(recent, AxMessage::NotarVote([2; 32]), positions),
+            None
+        );
         // going back to an earlier slot does not bring forgotten slots back
-        assert_eq!(signer.sign(old, AxMessage::FinalVote), None);
+        assert_eq!(signer.sign(old, AxMessage::FinalVote, positions), None);
     }
 }

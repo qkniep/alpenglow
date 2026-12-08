@@ -7,6 +7,7 @@ use crate::consensus::{
     QUORUM_THRESHOLD, STRONG_QUORUM_THRESHOLD, WEAK_QUORUM_THRESHOLD, WEAKEST_QUORUM_THRESHOLD,
 };
 use crate::crypto::ax::{AxEpochKeys, AxEpochRoots};
+use crate::crypto::coded::Positions;
 use crate::types::SLOTS_PER_WINDOW;
 use crate::{Slot, Stake, ValidatorIndex, ValidatorInfo};
 
@@ -56,11 +57,26 @@ impl EpochInfo {
         }
     }
 
+    /// Returns the positions of the validators of this epoch, which follow from their stakes.
+    ///
+    /// Validators need them to derive their Ax public keys for this epoch,
+    /// see [`crate::crypto::ax::AxSigner::epoch_public_keys`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the total stake is zero.
+    #[must_use]
+    pub fn ax_positions(&self) -> Positions {
+        let stakes: Vec<Stake> = self.validators.iter().map(|v| v.stake).collect();
+        Positions::new(&stakes)
+    }
+
     /// Adds the roots of the validators' Ax public keys for this epoch.
     ///
     /// # Panics
     ///
-    /// Panics if there is not exactly one root per validator.
+    /// Panics if there is not exactly one root per validator,
+    /// or if the roots do not come with the positions of this epoch's validators.
     #[must_use]
     pub fn with_ax_roots(mut self, ax_roots: AxEpochRoots) -> Self {
         assert!(
@@ -68,6 +84,10 @@ impl EpochInfo {
             "{} Ax roots for {} validators",
             ax_roots.num_validators(),
             self.validators.len()
+        );
+        assert!(
+            ax_roots.positions() == &self.ax_positions(),
+            "Ax roots come with positions for other stakes"
         );
         self.ax_roots = Some(Arc::new(ax_roots));
         self
@@ -208,9 +228,11 @@ mod tests {
         let (first_slot, num_slots) = (Slot::new(0), 2);
         let cluster = AxClusterTag::new(&[42; 32]);
         let signer = AxSigner::new([1; 32], cluster, v1);
-        let public_keys = Arc::new(signer.epoch_public_keys(first_slot, num_slots));
+        let positions = epoch_info.ax_positions();
+        let public_keys = signer.epoch_public_keys(first_slot, num_slots, &positions);
+        let public_keys = Arc::new(public_keys);
         let roots = vec![Hash::random_for_test(), public_keys.root()];
-        let roots = AxEpochRoots::new(cluster, first_slot, num_slots, roots);
+        let roots = AxEpochRoots::new(cluster, first_slot, num_slots, roots, positions);
         let epoch_info = Arc::new(epoch_info.with_ax_roots(roots));
 
         // the epoch info is shared, but what one node received is of no use to another
@@ -218,7 +240,8 @@ mod tests {
         let node1 = ValidatorEpochInfo::new(v1, epoch_info);
         let (keys0, keys1) = (node0.ax_keys().unwrap(), node1.ax_keys().unwrap());
         keys0.insert(v1, public_keys).unwrap();
-        let sig = signer.sign(first_slot, AxMessage::SkipVote).unwrap();
+        let sig = signer.sign(first_slot, AxMessage::SkipVote, keys0.positions());
+        let sig = sig.unwrap();
         let verify = |keys| sig.verify(keys, v1, first_slot, AxMessage::SkipVote);
         assert_eq!(verify(keys0), Ok(()));
         assert_eq!(verify(keys1), Err(AxSignatureError::UnknownPublicKeys));

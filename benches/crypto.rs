@@ -4,8 +4,9 @@
 #![expect(clippy::unwrap_used, reason = "benchmarks panic on setup failure")]
 
 use alpenglow::crypto::merkle::{SliceMerkleTree, SliceProof};
-use alpenglow::crypto::{IndividualSignature, Signature, aggsig, hash, signature, wots};
+use alpenglow::crypto::{IndividualSignature, Signature, aggsig, coded, hash, signature, wots};
 use alpenglow::shredder::{MAX_DATA_PER_SHRED, MAX_DATA_PER_SLICE};
+use alpenglow::{Stake, ValidatorIndex};
 use divan::counter::{BytesCount, ItemsCount};
 use rand::prelude::*;
 
@@ -232,5 +233,47 @@ fn verify_wots(bencher: divan::Bencher) {
         })
         .bench_values(|(public_key, key, message, signature)| {
             wots::verify(&public_key, key, &message, &signature)
+        });
+}
+
+/// Arbitrary seed, key identifier and hash for the benchmarks of coded signatures,
+/// and the positions of a validator that signs `N` symbols.
+fn coded_inputs<const N: usize>() -> (wots::Seed, wots::KeyId, [u8; 32], coded::PositionRange) {
+    let (seed, key, hash) = wots_inputs();
+    // a position stands for one in 250 parts of the stake
+    let stakes = [Stake::new(N as u64), Stake::new(250 - N as u64)];
+    let positions = coded::Positions::new(&stakes);
+    let positions = positions
+        .of(ValidatorIndex::new(0))
+        .expect("first of two validators has positions");
+    assert_eq!(positions.num_symbols(), N);
+    (seed, key, hash, positions.clone())
+}
+
+#[divan::bench(consts = [1, 5, 26])]
+fn keygen_coded<const N: usize>(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(coded_inputs::<N>)
+        .bench_values(|(seed, key, _, positions)| coded::public_key(&seed, key, &positions));
+}
+
+#[divan::bench(consts = [1, 5, 26])]
+fn sign_coded<const N: usize>(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(coded_inputs::<N>)
+        .bench_values(|(seed, key, hash, positions)| coded::sign(&seed, key, &hash, &positions));
+}
+
+#[divan::bench(consts = [1, 5, 26])]
+fn verify_coded<const N: usize>(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (seed, key, hash, positions) = coded_inputs::<N>();
+            let public_key = coded::public_key(&seed, key, &positions);
+            let signature = coded::sign(&seed, key, &hash, &positions);
+            (public_key, key, hash, positions, signature)
+        })
+        .bench_values(|(public_key, key, hash, positions, signature)| {
+            coded::verify(&public_key, key, &hash, &positions, &signature)
         });
 }
