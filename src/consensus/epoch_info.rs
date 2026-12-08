@@ -1,9 +1,12 @@
 // Copyright (c) Anza Technology, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use crate::consensus::{
     QUORUM_THRESHOLD, STRONG_QUORUM_THRESHOLD, WEAK_QUORUM_THRESHOLD, WEAKEST_QUORUM_THRESHOLD,
 };
+use crate::crypto::ax::{AxEpochKeys, AxEpochRoots};
 use crate::types::SLOTS_PER_WINDOW;
 use crate::{Slot, Stake, ValidatorIndex, ValidatorInfo};
 
@@ -15,15 +18,20 @@ use crate::{Slot, Stake, ValidatorIndex, ValidatorInfo};
 pub struct EpochInfo {
     validators: Vec<ValidatorInfo>,
     total_stake: Stake,
+    /// Roots of the validators' Ax public keys for this epoch, if they committed to any.
+    ax_roots: Option<Arc<AxEpochRoots>>,
 }
 
 /// Per-validator epoch information, wrapping shared [`EpochInfo`].
 ///
-/// Adds the node's own identity on top of the shared epoch data.
+/// Adds the node's own identity on top of the shared epoch data,
+/// and the Ax public keys the node received from the validators of the epoch.
 #[derive(Clone, Debug)]
 pub struct ValidatorEpochInfo {
     own_id: ValidatorIndex,
-    epoch: EpochInfo,
+    epoch: Arc<EpochInfo>,
+    /// Ax public keys received so far, if the validators committed to any.
+    ax_keys: Option<AxEpochKeys>,
 }
 
 impl EpochInfo {
@@ -44,7 +52,25 @@ impl EpochInfo {
         Self {
             validators,
             total_stake,
+            ax_roots: None,
         }
+    }
+
+    /// Adds the roots of the validators' Ax public keys for this epoch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is not exactly one root per validator.
+    #[must_use]
+    pub fn with_ax_roots(mut self, ax_roots: AxEpochRoots) -> Self {
+        assert!(
+            ax_roots.num_validators() == self.validators.len(),
+            "{} Ax roots for {} validators",
+            ax_roots.num_validators(),
+            self.validators.len()
+        );
+        self.ax_roots = Some(Arc::new(ax_roots));
+        self
     }
 
     /// Returns all validators in this epoch.
@@ -108,13 +134,18 @@ impl ValidatorEpochInfo {
     /// # Panics
     ///
     /// Panics if `own_id` is not a valid validator index.
-    pub fn new(own_id: ValidatorIndex, epoch: EpochInfo) -> Self {
+    pub fn new(own_id: ValidatorIndex, epoch: Arc<EpochInfo>) -> Self {
         assert!(
             own_id.as_usize() < epoch.validators.len(),
             "own_id {own_id} is out of range for {} validators",
             epoch.validators.len()
         );
-        Self { own_id, epoch }
+        let ax_keys = epoch.ax_roots.clone().map(AxEpochKeys::new);
+        Self {
+            own_id,
+            epoch,
+            ax_keys,
+        }
     }
 
     /// Returns our own validator index.
@@ -128,12 +159,27 @@ impl ValidatorEpochInfo {
     pub fn epoch_info(&self) -> &EpochInfo {
         &self.epoch
     }
+
+    /// Returns the Ax public keys received from the validators of the epoch so far.
+    ///
+    /// Returns `None` if the validators did not commit to any, see
+    /// [`EpochInfo::with_ax_roots`]. Public keys are added as they are received,
+    /// see [`AxEpochKeys::insert`].
+    #[must_use]
+    pub fn ax_keys(&self) -> Option<&AxEpochKeys> {
+        self.ax_keys.as_ref()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::Stake;
+    use std::sync::Arc;
+
+    use super::ValidatorEpochInfo;
+    use crate::crypto::Hash;
+    use crate::crypto::ax::{AxClusterTag, AxEpochRoots, AxMessage, AxSignatureError, AxSigner};
     use crate::test_utils::generate_validators;
+    use crate::{Slot, Stake, ValidatorIndex};
 
     #[test]
     fn quorums() {
@@ -150,5 +196,31 @@ mod tests {
         assert!(epoch_info.is_quorum(Stake::new(7)));
         assert!(!epoch_info.is_strong_quorum(Stake::new(7)));
         assert!(epoch_info.is_strong_quorum(Stake::new(9)));
+    }
+    #[test]
+    fn ax_keys_are_received_per_node() {
+        let (_, epoch_info) = generate_validators(2);
+        let (v0, v1) = (ValidatorIndex::new(0), ValidatorIndex::new(1));
+        // there are no public keys to receive unless the validators committed to roots
+        let without_roots = ValidatorEpochInfo::new(v0, Arc::new(epoch_info.clone()));
+        assert!(without_roots.ax_keys().is_none());
+
+        let (first_slot, num_slots) = (Slot::new(0), 2);
+        let cluster = AxClusterTag::new(&[42; 32]);
+        let signer = AxSigner::new([1; 32], cluster, v1);
+        let public_keys = Arc::new(signer.epoch_public_keys(first_slot, num_slots));
+        let roots = vec![Hash::random_for_test(), public_keys.root()];
+        let roots = AxEpochRoots::new(cluster, first_slot, num_slots, roots);
+        let epoch_info = Arc::new(epoch_info.with_ax_roots(roots));
+
+        // the epoch info is shared, but what one node received is of no use to another
+        let node0 = ValidatorEpochInfo::new(v0, Arc::clone(&epoch_info));
+        let node1 = ValidatorEpochInfo::new(v1, epoch_info);
+        let (keys0, keys1) = (node0.ax_keys().unwrap(), node1.ax_keys().unwrap());
+        keys0.insert(v1, public_keys).unwrap();
+        let sig = signer.sign(first_slot, AxMessage::SkipVote).unwrap();
+        let verify = |keys| sig.verify(keys, v1, first_slot, AxMessage::SkipVote);
+        assert_eq!(verify(keys0), Ok(()));
+        assert_eq!(verify(keys1), Err(AxSignatureError::UnknownPublicKeys));
     }
 }

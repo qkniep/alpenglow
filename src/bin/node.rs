@@ -94,7 +94,7 @@ fn create_node(config: ConfigFile) -> Node {
     // turn ConfigFile into an actual node
     let epoch_info = Arc::new(ValidatorEpochInfo::new(
         ValidatorIndex::new(config.id),
-        EpochInfo::new(config.gossip.clone()),
+        Arc::new(EpochInfo::new(config.gossip.clone())),
     ));
     let start_port = config.port;
     let network = UdpNetwork::new(start_port);

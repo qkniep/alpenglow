@@ -40,7 +40,10 @@ struct Workload {
 /// This split exercises all of the per-slot structures.
 fn build_workload(num_validators: u64) -> Workload {
     let (sks, epoch_info) = generate_validators(num_validators);
-    let epoch_info = Arc::new(ValidatorEpochInfo::new(ValidatorIndex::new(0), epoch_info));
+    let epoch_info = Arc::new(ValidatorEpochInfo::new(
+        ValidatorIndex::new(0),
+        Arc::new(epoch_info),
+    ));
     let slot = Slot::new(1);
     let hash_a: BlockHash = Hash::random_for_test().into();
     let hash_b: BlockHash = Hash::random_for_test().into();
