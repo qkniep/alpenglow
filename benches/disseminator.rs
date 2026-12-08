@@ -43,7 +43,7 @@ fn turbine_tree(bencher: divan::Bencher) {
                     repair_responder_address: addr,
                 })
                 .collect();
-            let epoch_info = EpochInfo::new(validators);
+            let epoch_info = Arc::new(EpochInfo::new(validators));
             let turbine1 = Turbine::new(
                 net1,
                 Arc::new(ValidatorEpochInfo::new(
