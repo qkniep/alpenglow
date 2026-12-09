@@ -1086,9 +1086,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logforth"
-version = "0.30.1"
+version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "522000d3921e4b089de59204d2d3ca8792cd53f8ce5a54b5ac8b9a6e867259f0"
+checksum = "879c78625316b5de6318e2f7ec4d12dfc0187d873f44ecf8a087dce6169f1ed7"
 dependencies = [
  "logforth-bridge-log",
  "logforth-core",
@@ -1097,9 +1097,9 @@ dependencies = [
 
 [[package]]
 name = "logforth-bridge-log"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c7224c78547e542572ae4d1f787f96c4395a4c3f24513bf221bd8e49888f610"
+checksum = "12290139df2c143362052f326a49878796a65ecf5cbbf1ae3c4102bd2c9be847"
 dependencies = [
  "log",
  "logforth-core",
@@ -1107,18 +1107,15 @@ dependencies = [
 
 [[package]]
 name = "logforth-core"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "400ba5305e0cb6819efa6c2c503020562eb5b47fd53c91c935be55af1ffd374e"
-dependencies = [
- "anyhow",
-]
+checksum = "02cef54e00faec5fd40ee3785074c53c7cd419824a1a5e7c37b78a20e5fc3659"
 
 [[package]]
 name = "logforth-filter-rustlog"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e8431cfa1d3eeca479c363651320a66c7003350528f678b30e8c1474fb0d802"
+checksum = "10389c30bcdc3053ab43ca1d78bb377389fc6b62dadc608cbfe75f3197ae53f6"
 dependencies = [
  "logforth-core",
 ]
