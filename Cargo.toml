@@ -29,7 +29,7 @@ hex-literal = "1"
 hotpath = "0.33"
 libc = "0.2"
 log = "0.4"
-logforth = { version = "0.30", features = ["bridge-log", "filter-rustlog"] }
+logforth = { version = "0.31", features = ["bridge-log", "filter-rustlog"] }
 quick_cache = "0.7"
 opentelemetry = { version = "0.32", optional = true }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "internal-logs", "trace"], optional = true }
