@@ -478,9 +478,6 @@ name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "derive_more"
@@ -860,9 +857,9 @@ checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hotpath"
-version = "0.33.2"
+version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9ec5488420a88651abd438eb1ed1b215bc43a83b0e2700160f7877d3f556f3f"
+checksum = "d5652e0290d1c98497b65ca4205d2b8ae06868145ee46e27359f5ace137a00bc"
 dependencies = [
  "arc-swap",
  "cfg-if",
@@ -883,15 +880,15 @@ dependencies = [
 
 [[package]]
 name = "hotpath-drain"
-version = "0.33.2"
+version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f743c49de8aa139665b58ee52e5e3dae1807db6e47351f9cacd84e15c103a67"
+checksum = "f94b164a67a6a2d28b03cb6c7d738f4bdb870987c27313aa3e48294b19f9db1c"
 
 [[package]]
 name = "hotpath-macros"
-version = "0.33.2"
+version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25a466b30cb714ad1dc09dd5d246179ccf627f23d6ae4c280eef977b515ee6f9"
+checksum = "fee0be156154847eeb16120b5e7ec0018203cff36253ff6593de649a9cef4d5f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1920,7 +1917,6 @@ dependencies = [
  "deranged",
  "num-conv",
  "powerfmt",
- "serde_core",
  "time-core",
  "time-macros",
 ]
