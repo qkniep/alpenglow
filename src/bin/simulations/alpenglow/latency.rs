@@ -15,7 +15,8 @@ use rand::prelude::*;
 
 use crate::discrete_event_simulator::{
     Builder, Event, Protocol, Resources, SimTime, SimulationEngine, SimulationEnvironment, Stage,
-    Timings, broadcast_first_arrival_or_dep, broadcast_stake_threshold, column_min,
+    Timings, broadcast, broadcast_first_arrival_or_dep, broadcast_stake_threshold, column_min,
+    stake_threshold,
 };
 use crate::rotor::{RotorInstance, RotorInstanceBuilder, RotorLatencySimulation, RotorParams};
 
@@ -67,7 +68,11 @@ impl Stage for LatencyTestStage {
     fn events(&self, _params: &Self::Params) -> Vec<LatencyEvent> {
         match self {
             Self::Rotor => vec![LatencyEvent::Block],
-            Self::Notar => vec![LatencyEvent::LocalNotar, LatencyEvent::Notar],
+            Self::Notar => vec![
+                LatencyEvent::NotarSend,
+                LatencyEvent::LocalNotar,
+                LatencyEvent::Notar,
+            ],
             Self::Final1 => vec![LatencyEvent::LocalFastFinal, LatencyEvent::LocalSlowFinal],
             Self::Final2 => vec![LatencyEvent::LocalFinal, LatencyEvent::Final],
         }
@@ -78,6 +83,7 @@ impl Stage for LatencyTestStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum LatencyEvent {
     Block,
+    NotarSend,
     LocalNotar,
     Notar,
     LocalFastFinal,
@@ -93,6 +99,7 @@ impl Event for LatencyEvent {
     fn name(&self) -> String {
         match self {
             Self::Block => "block",
+            Self::NotarSend => "notar_send",
             Self::LocalNotar => "local_notar",
             Self::Notar => "notar",
             Self::LocalFastFinal => "local_fast_final",
@@ -104,16 +111,16 @@ impl Event for LatencyEvent {
     }
 
     fn should_track_stats(&self) -> bool {
-        true
+        !matches!(self, Self::NotarSend)
     }
 
     // TODO: simulate actual circular dependency (of certs and status)
     fn dependencies(&self, _params: &LatencySimParams) -> Vec<Self> {
         match self {
             Self::Block => vec![],
-            Self::LocalNotar => vec![Self::Block],
+            Self::NotarSend => vec![Self::Block],
+            Self::LocalNotar | Self::LocalFastFinal => vec![Self::NotarSend],
             Self::Notar => vec![Self::LocalNotar],
-            Self::LocalFastFinal => vec![Self::Block],
             Self::LocalSlowFinal => vec![Self::Notar],
             Self::LocalFinal => vec![Self::LocalFastFinal, Self::LocalSlowFinal],
             Self::Final => vec![Self::LocalFinal],
@@ -128,16 +135,9 @@ impl Event for LatencyEvent {
         resources: &mut Resources,
         environment: &SimulationEnvironment,
     ) -> Vec<SimTime> {
-        let broadcast_vote_threshold =
-            |resources: &mut Resources, threshold: f64| -> Vec<SimTime> {
-                broadcast_stake_threshold(
-                    dependency_timings[0],
-                    resources,
-                    environment,
-                    VOTE_SIZE,
-                    threshold,
-                )
-            };
+        // Normal and fast certificates count the same notarization votes.
+        let notar_threshold =
+            |threshold| stake_threshold(dependency_timings[0], environment, VOTE_SIZE, threshold);
 
         let local_or_cert = |resources: &mut Resources| -> Vec<SimTime> {
             broadcast_first_arrival_or_dep(dependency_timings[0], resources, environment, CERT_SIZE)
@@ -166,10 +166,17 @@ impl Event for LatencyEvent {
                     .expect("rotor block event should be recorded")
                     .to_vec()
             }
-            Self::LocalNotar => broadcast_vote_threshold(resources, 0.6),
+            Self::NotarSend => broadcast(dependency_timings[0], resources, environment, VOTE_SIZE),
+            Self::LocalNotar => notar_threshold(0.6),
             Self::Notar => local_or_cert(resources),
-            Self::LocalFastFinal => broadcast_vote_threshold(resources, 0.8),
-            Self::LocalSlowFinal => broadcast_vote_threshold(resources, 0.6),
+            Self::LocalFastFinal => notar_threshold(0.8),
+            Self::LocalSlowFinal => broadcast_stake_threshold(
+                dependency_timings[0],
+                resources,
+                environment,
+                VOTE_SIZE,
+                0.6,
+            ),
             Self::LocalFinal => column_min(dependency_timings),
             // NOTE: when sending final cert, final vote is already scheduled
             // TODO: this is not always optimal, handle this properly
